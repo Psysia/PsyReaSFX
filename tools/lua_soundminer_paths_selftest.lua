@@ -1,6 +1,6 @@
 -- Called by lua_soundminer_import_selftest with a synthetic profile and the
 -- same generated runtime, private catalog storage and host API as the app.
-return function(prs, fixture, launch, finish, key, read, write, mkdir)
+return function(prs, fixture, launch, finish, key, read, write, mkdir, close_tab)
   local database = fixture .. "/SoundminerV7/Databases/Synthetic.sqlite"
   local profile = fixture .. "/SoundminerV7/v7Prefs.xml"
   local relative = "/FX/impact.wav"
@@ -17,7 +17,7 @@ return function(prs, fixture, launch, finish, key, read, write, mkdir)
   legacy.runtime.favorites[legacy.path_key(asset.path)] = true
   legacy.mark_asset_database_change(asset)
   assert(legacy.save_database_now() and legacy.save_config())
-  legacy.webview_close()
+  close_tab(legacy)
 
   -- v7Prefs.xml is the application-owned document. Different versions may
   -- coexist. Include disabled, overlapping, escaped and unrelated rules.
@@ -55,9 +55,11 @@ return function(prs, fixture, launch, finish, key, read, write, mkdir)
   local source = assert(mapped.SoundminerMedia.open_source(asset.path))
   assert(source:read(12) == original:sub(1, 12) and source:unchanged() and source:close())
   local streamed
+  local audio_open, audio_close = mapped.reaper.PRS_Audio_Open, mapped.reaper.PRS_Audio_Close
   mapped.reaper.PRS_Audio_Open = function(path) streamed = path; return 17 end
   mapped.reaper.PRS_Audio_Close = function() end
   assert(mapped.SoundminerMedia.stream(asset) == 17 and key(streamed) == key(actual))
+  mapped.reaper.PRS_Audio_Open, mapped.reaper.PRS_Audio_Close = audio_open, audio_close
   local prepared
   assert(mapped.SoundminerMedia.prepare({asset}, function(ok) prepared = ok end))
   for _ = 1, 12 do mapped.SoundminerMedia.process() end
@@ -85,6 +87,7 @@ return function(prs, fixture, launch, finish, key, read, write, mkdir)
     end
     return raw(path)
   end
+  local local_drives = mapped.reaper.PRS_SM_LocalDrives
   mapped.reaper.PRS_SM_LocalDrives = function() return "QR" end
   local function resolve(path) return mapped.SoundminerPaths.resolve(path) end
   assert(key(resolve("/Volumes/Portable/one/deep/a.wav")) == "q:/one/deep/a.wav")
@@ -117,6 +120,8 @@ return function(prs, fixture, launch, finish, key, read, write, mkdir)
   write(profile, '<PROPERTIES><relinkpresets><item source="/Volumes/SM-Audio" dest="R:/explicit" state="1"/></relinkpresets></PROPERTIES>')
   assert(key(resolve(logical)) == "r:/explicit/fx/impact.wav", "pick up complete preference edits without reopening")
   write(profile, xml)
+  local scope = mapped.PsyReaSFXScope
   mapped.PsyReaSFXScope = {kind="soundminer", sourcePath=fixture .. "/SoundminerV6/Databases/Coexisting.sqlite"}
   assert(key(resolve(logical)) == "r:/v6/fx/impact.wav", "use the database's own application profile")
+  mapped.PsyReaSFXScope, mapped.reaper.PRS_SM_LocalDrives = scope, local_drives
 end

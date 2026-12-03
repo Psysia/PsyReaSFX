@@ -1,5 +1,5 @@
--- Run the actual generated runtime in independent Lua environments, as separate
--- REAPER ReaScripts do. Only host/device/window APIs are mocked. All writes are
+-- Run the generated runtime with its production catalog contexts and one
+-- WebView. Only host/device/window APIs are mocked. All writes are
 -- restricted to the generated fixture; original PRS files are byte-compared.
 local entry = assert(arg[1], "generated WebView runtime required")
 local fixture = assert(arg[2], "fresh synthetic fixture directory required"):gsub("\\", "/"):gsub("/+$", "")
@@ -29,7 +29,8 @@ end
 write(resource .. "/PsyReaSFX_Runtime.lua", read(entry))
 write(resource .. "/runtime-lock.json", read(arg[3] or "dependencies/reawebapi/windows-x64.lock.json"))
 entry = resource .. "/PsyReaSFX_Runtime.lua"
-local inventory, extstate, windows, actions, queued = {}, {}, {}, {}, {}
+local inventory, extstate, windows, actions = {}, {}, {}, {}
+local incoming, outgoing = {}, {}
 local command_count, focus_count, window_id = 0, 0, 0
 local function register_directory(path)
   local normalized = key(path)
@@ -54,6 +55,18 @@ local function mkdir(path)
   register_directory(path)
   return 1
 end
+local function settle(env)
+  env.runtime = assert(env.AppState.raw)
+  env.runtime.auto_backup, env.runtime.watch_enabled = false, false
+  for _ = 1, 100 do
+    if not env.runtime.startup_session then break end
+    assert(not env.runtime.startup_session.failure, env.runtime.startup_session.failure)
+    env.process_startup()
+  end
+  assert(not env.runtime.startup_session, "catalog startup")
+  env.can_run_heavy_job = function() return true end
+  return env
+end
 local function boot(path, context)
   local env = setmetatable({}, { __index = _G })
   env._G = env
@@ -62,7 +75,7 @@ local function boot(path, context)
     if name == "APPDATA" then return fixture end
     return os.getenv(name)
   end}, {__index = os})
-  env.loadfile = function(file, mode) return loadfile(file, mode or "t", env) end
+  env.loadfile = function(file, mode, target) return loadfile(file, mode or "t", target or env) end
   local deferred
   env.reaper = {
     ReaWeb_ReadSharedRange = function(file, offset, count)
@@ -103,8 +116,8 @@ local function boot(path, context)
     ReaWeb_Open = function() window_id = window_id + 1; windows[window_id] = true; return window_id end,
     ReaWeb_IsOpen = function(id) return windows[id] == true end,
     ReaWeb_IsReady = function() return true end,
-    ReaWeb_Send = function() return true end,
-    ReaWeb_Receive = function() return "" end,
+    ReaWeb_Send = function(id, message) assert(windows[id]); outgoing[#outgoing + 1] = message; return true end,
+    ReaWeb_Receive = function(id) assert(windows[id]); return table.remove(incoming, 1) or "" end,
     ReaWeb_Close = function(id) windows[id] = nil end,
     ReaWeb_Show = function() end,
     ReaWeb_Focus = function() focus_count = focus_count + 1 end,
@@ -112,25 +125,20 @@ local function boot(path, context)
       for action, registered in pairs(actions) do if registered == file then return action end end
       local id = #actions + 1; actions[id] = file; return id
     end,
-    Main_OnCommand = function(action) command_count = command_count + 1; queued[#queued + 1] = assert(actions[action]) end,
+    Main_OnCommand = function(action) command_count = command_count + 1; assert(actions[action]) end,
     defer = function(callback) deferred = callback end,
     atexit = function() end,
     MB = function(message) error(message) end,
   }
   assert(env.loadfile(path))()
-  if not next(inventory) then inventory = env.neural_json_decode(read(fixture .. "/inventory.json")) end
-  env.runtime = assert(env.AppState.raw)
-  env.runtime.auto_backup, env.runtime.watch_enabled = false, false
-  for _ = 1, 100 do
-    if not env.runtime.startup_session then break end
-    assert(not env.runtime.startup_session.failure, env.runtime.startup_session.failure)
-    env.process_startup()
+  if env.PRS_SOUNDMINER_CONTEXT and not env.CatalogWindow then
+    assert(not deferred and not env.AppState, "legacy entry only requests a catalog activation")
+    return env
   end
-  assert(not env.runtime.startup_session and deferred, "runtime startup")
-  env.can_run_heavy_job = function() return true end
-  return env
+  if not next(inventory) then inventory = env.neural_json_decode(read(fixture .. "/inventory.json")) end
+  assert(deferred, "host schedules its frame loop")
+  return settle(env)
 end
-local function launch() return boot(assert(table.remove(queued, 1), "expected registered action")) end
 local function drain_save(env)
   for _ = 1, 1000 do
     if not env.runtime.database_snapshot_session then return end
@@ -154,6 +162,30 @@ register_directory(fixture .. "/audio/Music")
 inventory[key(fixture .. "/audio/FX")].files = {"fallback.wav","impact.wav","local.wav","no-frames.wav","not-in-soundminer.wav"}
 inventory[key(fixture .. "/audio/Music")].files = {"tone.wav"}
 local prs = boot(entry)
+local window = assert(prs.CatalogWindow)
+local function launch()
+  assert(window_id == 1 and windows[1], "all catalogs use the original window")
+  return settle(assert(window.sessions[window.active_id].env))
+end
+local function close_tab(env)
+  local result = window.close(env.PsyReaSFXScope.id)
+  assert(result.closed and not window.sessions[result.id] and windows[1])
+end
+local function rpc(method, params, origin, epoch)
+  local env = window.sessions[window.active_id].env
+  local id = "fixture:" .. method
+  incoming[1] = env.neural_json_encode({ id=id, protocol=1, method=method, params=params and next(params) and params,
+    catalogId=origin, catalogEpoch=epoch })
+  env.webview_receive()
+  for _, encoded in ipairs(outgoing) do
+    local message = env.neural_json_decode(encoded)
+    if message.id == id then outgoing = {}; return message end
+  end
+  error("No response for " .. method)
+end
+local response = rpc("session.ready", {})
+local session = assert(response.result, response.error)
+assert(session.catalogScope.id == "prs" and #session.catalogTabs == 1 and session.catalogTabs[1].id == "prs")
 assert(not pcall(boot, entry, { id = "../../original" }), "invalid wrapper context rejected before data access")
 local db_path = fixture .. "/SoundminerV7/Databases/Synthetic.sqlite"
 local cache_path = fixture .. "/SoundminerV7/Caches/waveforms.sqlite"
@@ -209,7 +241,7 @@ assert(sm.runtime.import_session and not manifest(sm).consumed)
 assert(coroutine.resume(sm.runtime.import_session.worker))
 sm.SoundminerImport.cancel(sm.runtime.import_session, true)
 assert(manifest(sm).importState == "pending")
-sm.webview_close()
+close_tab(sm)
 prs.SoundminerCatalog.activate(opened.id)
 sm = launch()
 sm.SoundminerCatalog.process_pending()
@@ -322,8 +354,18 @@ sm.runtime.watch_enabled = false
 
 local commands_before = command_count
 assert(prs.SoundminerCatalog.open(params).reused)
-assert(prs.SoundminerCatalog.activate(opened.id).reused and sm.SoundminerCatalog.activate("prs").reused)
-assert(command_count == commands_before and focus_count >= 3, "existing windows focus without executing runtime action")
+local a = rpc("session.ready", {}).result
+assert(a.catalogScope.id == opened.id and #a.catalogTabs == 2)
+assert(prs.SoundminerCatalog.activate(opened.id).reused and window.epoch == a.catalogEpoch)
+assert(rpc("soundminer.catalog.activate", {id="prs"}, opened.id, a.catalogEpoch).ok)
+assert(window.active_id == "prs" and window.epoch > a.catalogEpoch)
+assert(not rpc("catalog.query", {search="stale A into PRS"}, opened.id, a.catalogEpoch).ok)
+assert(rpc("soundminer.catalog.activate", {id=opened.id}, "prs", window.epoch).ok)
+assert(window.active_id == opened.id and window.epoch > a.catalogEpoch)
+assert(not rpc("catalog.query", {search="stale A into A"}, opened.id, a.catalogEpoch).ok)
+assert(not rpc("catalog.query", {search="missing scope"}).ok)
+assert(sm.runtime.search == "" and prs.runtime.search == "" and command_count == commands_before and window_id == 1,
+  "switching reuses the host and delayed catalog requests never run")
 local catalog_list = sm.SoundminerCatalog.list()
 assert(catalog_list.current == opened.id and #catalog_list.catalogs == 2 and catalog_list.catalogs[1].id == "prs")
 assert(sm.WebUI.handlers["session.ready"]().catalogScope.id == opened.id)
@@ -358,19 +400,29 @@ assert(second.runtime.database_snapshot_session and not manifest(second).consume
 second.runtime.persistence_fault_injection = "after_close"
 drain_save(second)
 assert(second.runtime.soundminer_report.error ~= "" and snapshot_token.state == "failed" and not manifest(second).consumed)
+assert(not pcall(window.close, second_opened.id) and window.sessions[second_opened.id].env == second and window.active_id == second_opened.id,
+  "a failed save keeps the catalog available for retry")
 second.runtime.persistence_fault_injection = nil
-second.webview_close(); prs.SoundminerCatalog.activate(second_opened.id); second = launch()
-assert(finish(second).added == 1 and manifest(second).consumed)
+close_tab(second); prs.SoundminerCatalog.activate(second_opened.id); second = launch()
+local recovered = finish(second)
+assert(recovered.added == 0 and recovered.duplicates == 1 and #second.runtime.assets == 1 and manifest(second).consumed,
+  "closing after storage recovers saves the pending row, resume recognizes it")
 local second_asset = asset(second, "FX/impact.wav")
 assert(second_opened.id ~= opened.id and second_asset.description == "Second isolated library")
 assert(key(second.wave_cache_path(second_asset, thumbnail.count)) ~= key(sm.wave_cache_path(first, thumbnail.count)))
 assert(first.description == "中文描述\nsecond line" and original.description == "PRS-owned description")
+local focused_before = focus_count
+boot(sm.PsyReaSFXScope.rootDirectory .. "/Open-Catalog.lua")
+assert(focus_count == focused_before + 1 and command_count == commands_before)
+local legacy_request = assert(window.external_request())
+assert(legacy_request == opened.id and not window.external_request())
+assert(window.activate(legacy_request).reused and window.active_id == opened.id and window_id == 1)
 
 -- Reopening a consumed scope loads only its saved index and does not re-import.
 sm.runtime.watch_enabled, sm.runtime.resume_scan_on_start = true, true
 assert(sm.save_config())
 sm.write_scan_checkpoint({ reason = "Synthetic interrupted scan", roots = { fixture .. "/audio" } }, "scan")
-sm.webview_close()
+close_tab(sm)
 assert(not prs.SoundminerCatalog.activate(opened.id).reused)
 sm = launch(); first = asset(sm, "FX/impact.wav")
 sm.SoundminerCatalog.process_pending()
@@ -397,7 +449,7 @@ local cancel = launch(); cancel.SoundminerCatalog.process_pending()
 cancel.cancel_import_session()
 assert(cancel.runtime.soundminer_report.canceled and #cancel.runtime.assets == 0)
 assert(manifest(cancel).importState == "canceled")
-cancel.webview_close(); prs.SoundminerCatalog.activate(cancel.PsyReaSFXScope.id); cancel = launch()
+close_tab(cancel); prs.SoundminerCatalog.activate(cancel.PsyReaSFXScope.id); cancel = launch()
 cancel.SoundminerCatalog.process_pending()
 assert(not cancel.runtime.import_session, "explicit cancellation survives reopening")
 assert(cancel.SoundminerCatalog.resume().started)
@@ -415,7 +467,7 @@ assert(not cancel_session.database and not cancel.Jobs.active.catalog_pipeline)
 local saved_database = cancel.PsyReaSFXScope.dataDirectory .. "/index_v3.tsv"
 local saved_libraries = cancel.PsyReaSFXScope.dataDirectory .. "/libraries_v2.tsv"
 local previous_database, previous_libraries = read(saved_database), read(saved_libraries)
-cancel.webview_close(); prs.SoundminerCatalog.activate(cancel.PsyReaSFXScope.id); cancel = launch()
+close_tab(cancel); prs.SoundminerCatalog.activate(cancel.PsyReaSFXScope.id); cancel = launch()
 assert(cancel.runtime.assets[1].last_seen == -1, "unverified rows survive a close and reopen")
 assert(cancel.SoundminerCatalog.resume().started)
 local failed_token = cancel.runtime.import_session.job_token
@@ -432,7 +484,7 @@ assert(cancel.save_libraries() and cancel.save_database_now() and #cancel.runtim
 local empty_opened = prs.SoundminerCatalog.open({ path = fixture .. "/empty.sqlite", waveforms = false })
 local empty = launch()
 assert(finish(empty).added == 0 and manifest(empty).importState == "complete")
-empty.webview_close(); prs.SoundminerCatalog.activate(empty_opened.id); empty = launch()
+close_tab(empty); prs.SoundminerCatalog.activate(empty_opened.id); empty = launch()
 empty.SoundminerCatalog.process_pending(); assert(not empty.runtime.import_session, "a completed empty source stays empty")
 
 -- A reader temporarily prevents Windows from renaming the existing settings.
@@ -484,9 +536,23 @@ assert(sm.SoundminerImport.resolve_path({ FilePath = "X:/FX/a.wav" }, "X:/", "Y:
 assert(sm.SoundminerImport.resolve_path({ FilePath = "x:/FX/a.wav" }, "X:/fx", "Y:/Moved") == "Y:/Moved/a.wav")
 assert(sm.SoundminerImport.resolve_path({ FilePath = "/Volumes/Audio/a.wav" }, "/Volumes/audio", "/new") == "/Volumes/Audio/a.wav")
 assert(not sm.SoundminerImport.resolve_path({ FilePath = "X:/FX/a.wav" }, "X:/", "Y:/../outside"))
-assert(loadfile("tools/lua_soundminer_paths_selftest.lua"))()(prs, fixture, launch, finish, key, read, write, mkdir)
+assert(loadfile("tools/lua_soundminer_paths_selftest.lua"))()(prs, fixture, launch, finish, key, read, write, mkdir, close_tab)
+assert(loadfile("tools/lua_catalog_tab_lifecycle_selftest.lua"))()(prs, fixture, launch, finish, key, read, write, close_tab)
 for path, bytes in pairs(protected) do assert(read(path) == bytes, "original PRS data/cache changed: " .. path) end
 assert(original.description == "PRS-owned description" and prs.runtime.favorites[prs.path_key(original.path)] and #prs.runtime.assets == 1)
 assert(read(db_path) == database_before and read(cache_path) == cache_before, "source SQLite/cache unchanged")
+local restored_id, tab_count = window.active_id, #window.tabs()
+window.shutdown()
+local reopened = boot(entry).CatalogWindow
+assert(window_id == 2 and reopened.active_id == restored_id and #reopened.tabs() == tab_count)
+assert(reopened.sessions[restored_id].env and not reopened.sessions[second_opened.id].env,
+  "reopen restores the active catalog and leaves background indexes unloaded")
+reopened.shutdown()
+local cold_commands = command_count
+boot(sm.PsyReaSFXScope.rootDirectory .. "/Open-Catalog.lua")
+assert(command_count == cold_commands + 1 and window_id == 2, "a cold legacy action starts only the main runtime")
+local from_legacy = boot(entry).CatalogWindow
+assert(from_legacy.active_id == opened.id and window_id == 3 and windows[3])
+from_legacy.shutdown()
 io.open, os.remove, os.rename = native_open, native_remove, native_rename
-print("Soundminer integration: PASS (separate runtimes/data/cache/legacy/focus/identity/options/metadata/waves/offline/resume/mutation/persistence/failure)")
+print("Soundminer integration: PASS (one window, independent catalogs, epoch routing, persisted data, private audio and shared-read sources)")

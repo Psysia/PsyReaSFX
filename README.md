@@ -159,15 +159,15 @@ Detailed behavior, edge cases, dependencies, and shortcut suggestions are docume
 | Channel | Version | Notes |
 |---|---|---|
 | Stable | **0.9.3 WebView** | Default Windows x64 release, including the Beta 18 reliability fixes; requires ReaWebAPI. |
-| WebView beta | **0.9.4-beta8** | Browse while indexing, search Soundminer’s full-text index and resolve audio with Live Relink. |
-| Previous WebView beta | **0.9.3-beta18 (0.9.a)** | Retained for rollback through pre-releases. |
+| WebView beta | **0.9.4-beta9** | Switch independent Soundminer catalogs in one window and browse available rows during startup. |
+| Previous WebView beta | **0.9.4-beta8** | Available in ReaPack Versions for rollback. |
 | Legacy-renderer beta | **0.9.2-beta4** | Available in Versions for rollback. |
 | Archived Stable | **0.9.1 / 0.9.0 / 0.8.5 / 0.7.23** | Retained in ReaPack Versions and GitHub Releases. |
 | Optional component | [PsyReaSFX Neural Similarity][neural-download] | Local neural similar-sound search for Windows x64. |
 
 PsyReaSFX keeps normal acoustic search available without the [optional neural component][neural-download]. AI semantic search is a separate API-based feature; user audio is not uploaded by that feature.
 
-**0.9.4 Beta 8 includes its runtime and audition decoder.** Enable pre-releases in ReaPack, update **PsyReaSFX.lua**, then fully restart REAPER to load the updated native reader. For an offline installation, close REAPER, extract the ZIP and run **Install-PsyReaSFX.cmd**. [Beta 8 release notes](docs/releases/release-notes-webview-0.9.4-beta8.md)
+**0.9.4 Beta 9 includes its runtime and audition decoder.** Enable pre-releases in ReaPack, update **PsyReaSFX.lua**, then close and reopen all PRS windows when updating from Beta 8. From an earlier version, fully restart REAPER to load the bundled components. For an offline installation, close REAPER, extract the ZIP and run **Install-PsyReaSFX.cmd**. [Beta 9 release notes](docs/releases/release-notes-webview-0.9.4-beta9.md)
 
 Setup dialogs use Chinese when the Windows display language is Chinese and English otherwise.
 

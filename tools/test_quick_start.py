@@ -32,11 +32,11 @@ def main():
         qclose = api("API_PRS_Quick_Close", C.c_bool, I, C.c_bool)
         offsets = []
         with database.open("wb") as f:
-            f.write(b"path\tname\tduration\n")
+            f.write(b"path\tname\tduration\tchannels\tdescription\tlibrary\n")
             for i in range(rows):
                 name = f"field {i}" if i < rows-1 else "needle"
                 path = str(wav) if i==rows-1 else f"C:/synthetic/{i}.wav"
-                row = f"{path}\t{name}\t1"
+                row = f"{path}\t{name}\t1\t2\tfixture description\tFixture library"
                 offsets.append((str(f.tell()).encode(), row.lower().encode()))
                 f.write(row.encode()+b"\n")
         identity = 1  # same synthetic stat as lua_shared_readonly_fixture.lua
@@ -136,7 +136,50 @@ reaper.CF_Preview_Play = function(source)
   first_pcm=first_pcm or fixture_clock()
   return true
 end
+local function verify_first_page(path)
+  local raw = AppState.raw
+  local original_session = raw.startup_session
+  local first = assert(QuickCatalog.asset(path))
+  local second = QuickCatalog.find("field 100")[1]
+  assert(first and second and not QuickCatalog.first_page().items, "unrestored scope leaked a page")
+  raw.startup_session = nil
+  raw.results, raw.results_job, raw.results_dirty = {first, second}, nil, false
+  raw.db_dirty, raw.libraries_dirty = false, false
+  raw.view, raw.search, raw.sort_mode, raw.sort_desc = "all", "", "name", true
+  raw.library_filter_id = "fixture-library"
+  first._wave_keys = {path=first.path, size=first.size, [raw.mini_wave_points * 4] = "fixture-peaks"}
+  raw.wave_cache["fixture-peaks"] = {waveform = {peaks = {0, 0.25, 1, 0.1234}}}
+  QuickCatalog.remember_page()
+  raw.startup_session = original_session
+  original_session.phases = {["读取设置"] = 0}
+  local restored = QuickCatalog.first_page()
+  assert(restored.total == 2 and #restored.items == 2, "first page was not restored")
+  assert(restored.items[1].path == path and restored.items[2].path == second.path, "changed sort order")
+  assert(restored.items[1].waveform.peaks[3] == 1 and QuickCatalog.asset(path), "lost peaks or preview")
+  raw.workspace_tabs_loaded, raw.workspace_tab_active = true, 57
+  raw.workspace_tabs = {{id=57, context={view="all", search="", sort_mode="name",
+    sort_desc=true, library_filter_id="fixture-library"}}}
+  raw.search = "not yet restored"
+  assert(QuickCatalog.first_page().total == 2, "failed to use persisted active tab context")
+  raw.workspace_tabs_loaded, raw.search = nil, ""
+  raw.library_filter_id = "another-library"
+  assert(not QuickCatalog.first_page().items, "wrong library leaked the old page")
+  raw.library_filter_id = "fixture-library"
+  raw.search = "other"
+  assert(not QuickCatalog.first_page().items, "wrong search leaked the old page")
+  raw.search, raw.view = "", "favorites"
+  assert(not QuickCatalog.first_page().items, "favorite view leaked an ordinary page")
+  raw.view = "all"
+  local journal = assert(io.open(arg[2] .. "/Scripts/PsyReaSFX/index_v3.journal", "wb"))
+  journal:write("fixture revision")
+  journal:close()
+  assert(not QuickCatalog.first_page().items, "changed catalog journal leaked the old page")
+end
 local incoming, cursor = "", 1
+local function request(id, name, params)
+  return neural_json_encode({protocol=1, id=id, method=name, params=params,
+    catalogId=CatalogWindow and CatalogWindow.active_id, catalogEpoch=CatalogWindow and CatalogWindow.epoch})
+end
 reaper.ReaWeb_Receive = function() local message=incoming; incoming=""; return message end
 local start = fixture_clock()
 assert(loadfile(entry))()
@@ -144,17 +187,21 @@ for i=1,150 do
   while cursor<=#messages do
     local m=neural_json_decode(messages[cursor]); cursor=cursor+1
     if m.id=="bench" then
-      assert(m.ok and #m.result.items==1 and m.result.items[1].name=="needle")
+      assert(m.ok, m.error)
+      assert(#m.result.items==1 and m.result.items[1].name=="needle", "native text index returned the wrong row")
+      assert(m.result.items[1].channels == 2 and m.result.items[1].description == "fixture description"
+        and m.result.items[1].library == "Fixture library", "ordinary result columns missing")
       assert(AppState.raw.startup_session,"query waited for full startup")
       clicked=fixture_clock();query_ms=(clicked-start)*1000;hydrated=#AppState.raw.assets
-      incoming=neural_json_encode({protocol=1,id="play",method="startup.preview",params={path=m.result.items[1].path}})
+      incoming=request("play", "startup.preview", {path=m.result.items[1].path})
     elseif m.id=="play" then
       assert(m.ok and m.result and first_pcm,m.error or "preview did not play")
+      verify_first_page(AppState.raw.preview_path)
       return neural_json_encode({first_search_reply_ms=query_ms, rows_hydrated=hydrated, total_rows=50000,
         click_to_pcm_with_simulated_host_ms=(first_pcm-clicked)*1000})
     end
     if not clicked and m.event=="state" and m.data.startup and m.data.startup.indexed then
-      incoming='{"protocol":1,"id":"bench","method":"startup.search","params":{"query":"needle","explicit":true}}'
+      incoming=request("bench", "startup.search", {query="needle", explicit=true})
     end
   end
   fixture_defer(); deferred()

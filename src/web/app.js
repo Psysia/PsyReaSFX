@@ -11,7 +11,82 @@ import {
   migrateTheme,
 } from "./themes.js";
 
-const $ = (id) => document.getElementById(id);
+// Keep the native window and transport alive. Each activation owns its DOM,
+// closures and host binding, even when the same library is activated again.
+let workspaceRoot = document.getElementById("catalog-workspace");
+const workspaceTemplate = workspaceRoot.cloneNode(true);
+let workspace = createWorkspace(workspaceRoot);
+const catalogViews = new Map();
+let connection;
+let activeCatalog;
+window.addEventListener("beforeunload", () => {
+  workspace.dispose();
+  connection?.close();
+}, { once: true });
+try {
+  connection = await connectHost();
+  activeCatalog = connection.catalog;
+  workspace.connect(connection.bindCatalog());
+  const receiveState = (state) => {
+    const focusTabs = workspaceRoot.querySelector("#catalog-tabs")?.contains(document.activeElement);
+    if (connection.catalog !== activeCatalog) {
+      if (activeCatalog) catalogViews.set(activeCatalog.id, workspace.remember());
+      workspace.dispose();
+      activeCatalog = connection.catalog;
+      const nextRoot = workspaceTemplate.cloneNode(true);
+      workspaceRoot.replaceWith(nextRoot);
+      workspaceRoot = nextRoot;
+      workspace = createWorkspace(nextRoot, catalogViews.get(activeCatalog?.id), connection.bindCatalog());
+    }
+    if (Array.isArray(state.catalogTabs)) {
+      const open = new Set(state.catalogTabs.map((tab) => tab.id));
+      for (const id of catalogViews.keys()) if (!open.has(id)) catalogViews.delete(id);
+    }
+    workspace.applySnapshot(state);
+    if (focusTabs && !workspaceRoot.contains(document.activeElement)) {
+      const tabs = workspaceRoot.querySelector("#catalog-tabs");
+      (tabs.hidden ? workspaceRoot.querySelector("#catalog-switch") : tabs.querySelector('[aria-selected="true"]'))?.focus();
+    }
+  };
+  connection.addEventListener("state", (event) => receiveState(event.detail));
+  if (connection.state) receiveState(connection.state);
+  connection.subscribeDrops?.((payload) => workspace.drop(payload)).catch((error) => workspace.dropError(error));
+} catch (error) {
+  workspace.connectionError(error);
+}
+function workspacePreferenceKey(scope) {
+  const base = "psyreasfx.workspace.v1";
+  return scope?.kind === "soundminer" && scope.id ? `${base}.${scope.id}` : base;
+}
+
+function createWorkspace(root, restored, initialHost) {
+const lifetime = new AbortController();
+const $ = (id) => root.isConnected ? document.getElementById(id) : root.querySelector(`#${CSS.escape(id)}`);
+function listen(target, type, callback, options) {
+  target.addEventListener(type, callback, {
+    ...(typeof options === "boolean" ? { capture: options } : options),
+    signal: lifetime.signal,
+  });
+}
+const timers = new Set();
+function later(callback, delay) {
+  if (lifetime.signal.aborted) return;
+  const handle = window.setTimeout(() => {
+    timers.delete(handle);
+    callback();
+  }, delay);
+  timers.add(handle);
+  return handle;
+}
+function stopTimer(handle) {
+  timers.delete(handle);
+  window.clearTimeout(handle);
+}
+function onFrame(callback) {
+  return requestAnimationFrame((now) => {
+    if (!lifetime.signal.aborted) callback(now);
+  });
+}
 const defaults = {
   version: 1,
   themeColorsVersion: 3,
@@ -61,7 +136,7 @@ const defaults = {
     catid: 90,
   },
 };
-let preferenceKey = "psyreasfx.workspace.v1";
+let preferenceKey = workspacePreferenceKey(initialHost?.session.catalogScope);
 let preferencesReady = false;
 function readPreferences(key) {
   try {
@@ -84,18 +159,19 @@ function readPreferences(key) {
 let prefs = readPreferences(preferenceKey);
 migrateTheme(prefs);
 const systemTheme = matchMedia("(prefers-color-scheme: dark)");
-systemTheme.addEventListener("change", () => {
+listen(systemTheme, "change", () => {
   if (prefs.themeMode !== "system") return;
   applyPreferences();
   persist();
 });
 
 const localizer = createLocalizer();
+document.documentElement.lang = "zh-CN";
 localizer.setLanguage(prefs.language);
 let host;
 let snapshot;
 let quickSequence = 0;
-let quickDraft = null;
+let quickDraft = restored?.quickDraft ?? null;
 let page;
 let pageSequence = 0;
 let selectionIntent = 0;
@@ -107,7 +183,7 @@ const folderCache = new Map();
 let detailPaintKey;
 let detailPaintWave;
 const fullMetadata = new Map();
-let inspectorTab = "metadata";
+let inspectorTab = restored?.inspectorTab || "metadata";
 let sidebarSignature;
 let tabsSignature;
 let dirtyFields = {};
@@ -119,7 +195,7 @@ let regionDrag;
 let sortDescending = false;
 let pageRetry;
 let waveRetry;
-let transferDraft = {};
+let transferDraft = restored?.transferDraft || {};
 let reportTimer;
 let waveFailure = "";
 let wavePending = false;
@@ -127,12 +203,12 @@ let waveStatus = null;
 let pageTask;
 let lastPageKey;
 let lastPageContent;
-const folderOpen = new Set();
+const folderOpen = new Set(restored?.folderOpen);
 let ucsCatalog;
 let ucsLoading;
-const ucsOpen = new Set();
-const tabScroll = new Map();
-const metadataDrafts = new Map();
+const ucsOpen = new Set(restored?.ucsOpen);
+const tabScroll = new Map(restored?.tabScroll);
+const metadataDrafts = new Map(restored?.metadataDrafts);
 const metadataSaving = new Set();
 const metadataLoading = new Set();
 const playbackClock = new PlaybackClock();
@@ -171,14 +247,15 @@ function node(tag, className, content) {
 }
 
 function report(error) {
+  if (lifetime.signal.aborted || error?.name === "AbortError") return;
   $("status").textContent = error?.message || String(error);
   $("status").classList.add("error");
   $("activity-text").textContent = error?.message || String(error);
   $("activity-status").classList.add("has-error");
   $("toast-message").textContent = error?.message || String(error);
   $("toast").hidden = false;
-  clearTimeout(reportTimer);
-  reportTimer = setTimeout(() => {
+  stopTimer(reportTimer);
+  reportTimer = later(() => {
     $("toast").hidden = true;
   }, 9000);
   if ($("settings-dialog").open) {
@@ -195,6 +272,7 @@ function report(error) {
 
 function action(callback) {
   return (...args) => {
+    if (lifetime.signal.aborted) return;
     try {
       return Promise.resolve(callback(...args)).catch(report);
     } catch (error) {
@@ -209,6 +287,7 @@ async function copySourcePath(path) {
 }
 
 function command(method, params) {
+  if (lifetime.signal.aborted) return Promise.reject(new DOMException("Catalog view expired", "AbortError"));
   if (!host) return Promise.reject(new Error("宿主尚未连接"));
   if (
     [
@@ -256,7 +335,7 @@ function clamp(value, minimum, maximum) {
 }
 
 function persist() {
-  if (!preferencesReady) return;
+  if (!preferencesReady || lifetime.signal.aborted) return;
   try {
     localStorage.setItem(preferenceKey, JSON.stringify(prefs));
   } catch {
@@ -265,6 +344,7 @@ function persist() {
 }
 
 function applyPreferences() {
+  if (lifetime.signal.aborted) return;
   syncSystemTheme(prefs);
   const theme = resolveTheme(prefs.theme, prefs.themeMode);
   prefs.theme = theme.id;
@@ -297,7 +377,7 @@ function applyPreferences() {
   renderColumns();
   renderRows();
   updateNavigation();
-  requestAnimationFrame(drawDetail);
+  onFrame(drawDetail);
 }
 
 function layoutAudition() {
@@ -379,7 +459,7 @@ function resizeColumn(event, key) {
       key === "star" ? 28 : 60,
       1200,
     );
-    for (const element of document.querySelectorAll(`[data-column="${key}"]`))
+    for (const element of root.querySelectorAll(`[data-column="${key}"]`))
       element.style.width = `${width(key)}px`;
     const totalWidth = visibleColumns().reduce(
       (sum, [column]) => sum + width(column),
@@ -486,7 +566,7 @@ function endFileDrag(cancel = true) {
   const drag = fileDrag;
   if (!drag) return;
   fileDrag = null;
-  clearTimeout(drag.timer);
+  stopTimer(drag.timer);
   if (!drag.body && drag.element.hasPointerCapture(drag.pointerId))
     drag.element.releasePointerCapture(drag.pointerId);
   if (cancel && drag.phase === "preparing")
@@ -495,7 +575,7 @@ function endFileDrag(cancel = true) {
 }
 async function prepareFileDrag(drag) {
   if (drag !== fileDrag || drag.phase !== "armed") return;
-  clearTimeout(drag.timer);
+  stopTimer(drag.timer);
   drag.phase = "preparing";
   if (drag.body) { regionDrag = null; drawDetail(); updateReadouts(); }
   const hint = $("drag-hint");
@@ -516,7 +596,7 @@ async function prepareFileDrag(drag) {
         break;
       }
       begin = false;
-      await new Promise((resolve) => setTimeout(resolve, 80));
+      await new Promise((resolve) => later(resolve, 80));
     }
   } catch (error) {
     if (fileDrag === drag) report(error);
@@ -532,9 +612,9 @@ function armFileDrag(event, element, path, range, body = false) {
     x: event.clientX, y: event.clientY, path, range, body, phase: "armed" };
   fileDrag = drag;
   element.setPointerCapture(event.pointerId);
-  drag.timer = setTimeout(() => prepareFileDrag(drag), 260);
+  drag.timer = later(() => prepareFileDrag(drag), 260);
 }
-window.addEventListener("pointermove", (event) => {
+listen(window, "pointermove", (event) => {
   const drag = fileDrag;
   if (!drag || drag.pointerId !== event.pointerId || drag.phase !== "armed"
     || Math.hypot(event.clientX - drag.x, event.clientY - drag.y) <= 5) return;
@@ -543,7 +623,7 @@ window.addEventListener("pointermove", (event) => {
   else prepareFileDrag(drag);
 }, true);
 for (const name of ["pointerup", "pointercancel"]) {
-  window.addEventListener(name, (event) => {
+  listen(window, name, (event) => {
     if (fileDrag?.pointerId === event.pointerId && fileDrag.phase !== "native") endFileDrag();
   }, true);
 }
@@ -632,7 +712,8 @@ function attachArrangeDrag(element, assetPath, selection) {
   });
   element.addEventListener("dragstart", (event) => event.preventDefault());
 }
-window.addEventListener(
+listen(
+  window,
   "keydown",
   (event) => {
     if (event.key === "Escape" && (arrangeGesture || fileDrag)) {
@@ -645,8 +726,8 @@ window.addEventListener(
   },
   true,
 );
-window.addEventListener("pagehide", cancelArrangeGesture);
-window.addEventListener("pagehide", () => endFileDrag());
+listen(window, "pagehide", cancelArrangeGesture);
+listen(window, "pagehide", () => endFileDrag());
 
 const thumbnailCache = new Map();
 function thumbnail(path) {
@@ -664,12 +745,55 @@ function thumbnail(path) {
   return thumbnailCache.get(path);
 }
 
+function attachResultActions(row, asset, early) {
+  if (early) {
+    const audition = action(() => command("startup.preview", {path: asset.path}));
+    row.tabIndex = 0;
+    row.onclick = (event) => { if (event.detail < 2) audition(); };
+    row.onkeydown = (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) audition();
+      }
+    };
+    return;
+  }
+  attachArrangeDrag(row, () => asset.path, false);
+  row.onclick = action((event) => {
+    if (event.altKey) return;
+    if (row.dataset.dragged) {
+      delete row.dataset.dragged;
+      return;
+    }
+    return selectAsset(asset, event);
+  });
+  row.ondblclick = action(() =>
+    command("preview.play", {
+      path: asset.path,
+      position: 0,
+      selection: false,
+    }),
+  );
+  row.oncontextmenu = (event) => {
+    event.preventDefault();
+    rowMenu(event, asset);
+  };
+  row.onpointerdown = (event) => {
+    if (event.altKey && event.button === 0) armFileDrag(event, row, asset.path, null);
+  };
+}
+
 function renderRows() {
   if (!page) return;
+  const rows = $("visible-rows");
+  const focusedPath = rows.contains(document.activeElement) && document.activeElement.matches(".result-row")
+    ? document.activeElement.dataset.path : null;
   const fragment = document.createDocumentFragment();
   const waveCanvases = [];
   for (const asset of page.items) {
-    const selected = asset.selected || snapshot?.selected?.path === asset.path;
+    const selected = page.early ? snapshot?.playing && snapshot.previewPath === asset.path
+      : asset.selected || snapshot?.selected?.path === asset.path;
     const row = node("div", `result-row${selected ? " selected" : ""}`);
     row.dataset.path = asset.path;
     const appearance = snapshot?.rowAppearance;
@@ -682,35 +806,29 @@ function renderRows() {
     row.setAttribute("role", "row");
     row.setAttribute("aria-selected", String(Boolean(selected)));
     row.title = [asset.name, asset.path, asset.description].filter(Boolean).join("\n");
-    attachArrangeDrag(row, () => asset.path, false);
-    row.onclick = action((event) => {
-      if (event.altKey) return;
-      if (row.dataset.dragged) {
-        delete row.dataset.dragged;
-        return;
-      }
-      return selectAsset(asset, event);
-    });
-    row.ondblclick = action(() =>
-      command("preview.play", {
-        path: asset.path,
-        position: 0,
-        selection: false,
-      }),
-    );
-    row.oncontextmenu = (event) => {
-      event.preventDefault();
-      rowMenu(event, asset);
-    };
-    row.onpointerdown = (event) => {
-      if (event.altKey && event.button === 0) armFileDrag(event, row, asset.path, null);
-    };
+    attachResultActions(row, asset, page.early);
     for (const [key] of visibleColumns()) {
       const cell = node("div", `result-cell ${key}`);
       cell.dataset.column = key;
       cell.style.width = `${width(key)}px`;
       cell.setAttribute("role", "gridcell");
-      if (key === "waveform") {
+      if (page.early && ["star", "waveform", "artwork_path"].includes(key)) {
+        // Only offer actions supported by the verified startup reader.
+        if (key === "waveform" && asset.waveform) {
+          const canvas = node("canvas");
+          const playhead = node("span", "mini-playhead");
+          playhead.setAttribute("aria-hidden", "true");
+          cell.append(canvas, playhead);
+          waveCanvases.push([canvas, asset.waveform, selected, asset]);
+          cell.title = localizer.text("点击此处试听");
+          cell.onclick = action((event) => {
+            event.stopPropagation();
+            const rect = canvas.getBoundingClientRect();
+            if (event.detail < 2 && rect.width)
+              return command("startup.preview", {path: asset.path, position: clamp((event.clientX - rect.left) / rect.width, 0, 0.999)});
+          });
+        }
+      } else if (key === "waveform") {
         const canvas = node("canvas");
         cell.append(canvas);
         const playhead = node("span", "mini-playhead");
@@ -810,11 +928,16 @@ function renderRows() {
     }
     fragment.append(row);
   }
-  $("visible-rows").style.transform =
+  rows.style.transform =
     `translateY(${page.offset * prefs.rowHeight}px)`;
-  $("visible-rows").replaceChildren(fragment);
+  rows.replaceChildren(fragment);
+  if (focusedPath) {
+    const focusedRow = [...rows.children].find((row) => row.dataset.path === focusedPath);
+    if (focusedRow && !page.early) focusedRow.tabIndex = -1;
+    (focusedRow || $("result-scroll")).focus({preventScroll: true});
+  }
   updateMiniPlayheads();
-  requestAnimationFrame(() => {
+  onFrame(() => {
     const color = getComputedStyle(document.body)
       .getPropertyValue("--text")
       .trim();
@@ -877,7 +1000,7 @@ function animatePlayback(now) {
     lastClockReadout = now;
   }
   if (playbackClock.active(now))
-    playbackFrame = requestAnimationFrame(animatePlayback);
+    playbackFrame = onFrame(animatePlayback);
 }
 
 function schedulePlayback() {
@@ -886,7 +1009,7 @@ function schedulePlayback() {
     !playbackFrame &&
     playbackClock.active(performance.now())
   )
-    playbackFrame = requestAnimationFrame(animatePlayback);
+    playbackFrame = onFrame(animatePlayback);
 }
 
 async function selectAsset(asset, event = {}, autoPlay, refresh = true) {
@@ -975,7 +1098,7 @@ function requestPage(force = true) {
           pageRequestAgain = true;
           continue;
         }
-        if (snapshot?.startup) break;
+        if (snapshot?.startup || (page?.early && result.pending)) break;
         lastPageKey = key;
         page = result;
         if (!detailWave && snapshot?.selected) {
@@ -992,12 +1115,12 @@ function requestPage(force = true) {
           lastPageContent = content;
           renderRows();
         }
-        clearTimeout(pageRetry);
+        stopTimer(pageRetry);
         if (
           prefs.columns.waveform &&
           result.items.some((asset) => !asset.waveform && !asset.waveError)
         )
-          pageRetry = setTimeout(() => requestPage(), 850);
+          pageRetry = later(() => requestPage(), 850);
       } catch (error) {
         report(error);
         break;
@@ -1045,9 +1168,9 @@ function updateNavigation() {
   prefs.navigationPanel = mode;
   if ($("source-title").textContent !== navigationTitles[mode])
     $("source-title").textContent = navigationTitles[mode];
-  for (const panel of document.querySelectorAll("[data-source-panel]"))
+  for (const panel of root.querySelectorAll("[data-source-panel]"))
     panel.hidden = !panel.dataset.sourcePanel.split(" ").includes(mode);
-  for (const button of document.querySelectorAll("[data-rail]")) {
+  for (const button of root.querySelectorAll("[data-rail]")) {
     const selected = button.dataset.rail === mode;
     button.classList.toggle("active", selected);
     if (button.getAttribute("aria-pressed") !== String(selected))
@@ -1168,7 +1291,7 @@ function folderBranch(root, folder = root) {
       if (!branch.isConnected || !branch.open) return;
       if (result.pending) {
         message.textContent = "正在整理文件夹索引…";
-        retry = setTimeout(() => {
+        retry = later(() => {
           if (branch.isConnected && branch.open) load(offset).catch(report);
         }, 650);
         return;
@@ -1206,7 +1329,7 @@ function folderBranch(root, folder = root) {
     if (branch.open) folderOpen.add(folder.path);
     else {
       folderOpen.delete(folder.path);
-      clearTimeout(retry);
+      stopTimer(retry);
     }
     if (branch.open && !loaded) return load();
   });
@@ -1431,6 +1554,60 @@ function renderTabs() {
   );
 }
 
+let catalogTabsSignature;
+function renderCatalogTabs(state) {
+  const bar = $("catalog-tabs"), chooser = $("catalog-switch");
+  const tabs = state.catalogTabs || [];
+  const current = state.catalogScope;
+  const multiple = tabs.length > 1;
+  const signature = JSON.stringify([tabs, current?.id, current?.name, prefs.language]);
+  if (signature === catalogTabsSignature) return;
+  catalogTabsSignature = signature;
+  bar.hidden = !multiple;
+  chooser.textContent = multiple ? "▾" : current?.kind === "soundminer"
+    ? `Soundminer · ${current.name}` : localizer.text("PRS 原有库");
+  bar.replaceChildren();
+  if (!multiple) return;
+  const activate = (id) => command("soundminer.catalog.activate", { id });
+  const close = (id) => command("soundminer.catalog.close", { id });
+  tabs.forEach((tab, index) => {
+    const selected = tab.id === current?.id;
+    const group = node("div", selected ? "catalog-tab active" : "catalog-tab");
+    const label = tab.kind === "prs" ? localizer.text("PRS 原有库") : `Soundminer · ${tab.name}`;
+    const button = node("button", null, label);
+    button.type = "button";
+    button.dataset.catalogId = tab.id;
+    button.dataset.literal = "";
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    button.title = label;
+    button.onclick = action(() => { if (!selected) return activate(tab.id); });
+    button.onkeydown = action((event) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      const target = step ? tabs[(index + step + tabs.length) % tabs.length]
+        : event.key === "Home" ? tabs[0] : event.key === "End" ? tabs.at(-1) : null;
+      if (target || (event.key === "Delete" && tab.kind === "soundminer")) {
+        event.preventDefault();
+        event.stopPropagation();
+        return target ? activate(target.id) : close(tab.id);
+      }
+    });
+    group.append(button);
+    if (tab.kind === "soundminer") {
+      const dismiss = node("button", "catalog-close", "×");
+      dismiss.type = "button";
+      dismiss.dataset.closeCatalog = tab.id;
+      dismiss.title = localizer.text("关闭素材库标签页");
+      dismiss.setAttribute("aria-label", `${dismiss.title} · ${tab.name}`);
+      dismiss.onclick = action(() => close(tab.id));
+      group.append(dismiss);
+    }
+    bar.append(group);
+  });
+  bar.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
 function applySnapshot(next) {
   const previous = snapshot;
   const previousEditor = metadataContextKey(previous);
@@ -1472,8 +1649,8 @@ function applySnapshot(next) {
     sortDescending = next.sortDescending;
     $("sort-direction").textContent = sortDescending ? "↓" : "↑";
   }
-  $("result-count").textContent = next.startup
-    ? next.startup.phase
+  $("result-count").textContent = next.startup || (next.pending && !next.count)
+    ? (page?.early && Number.isSafeInteger(page.total) ? `${page.total.toLocaleString()} 个结果` : "")
     : `${next.count.toLocaleString()} 个结果${next.pending ? " · 更新中" : ""}`;
 
   $("status").textContent = next.startup?.failure || next.status || "就绪";
@@ -1483,7 +1660,7 @@ function applySnapshot(next) {
   );
   if (next.error && (!previous?.error || next.status !== previous.status))
     report(next.status);
-  $("empty-state").hidden = !ready || next.loaded > 0;
+  $("empty-state").hidden = !ready || next.pending || next.loaded > 0;
   const soundminer = next.catalogScope?.kind === "soundminer";
   const smProgress = soundminerProgress(next.taskDetails?.import);
   if (!$("empty-state").hidden) {
@@ -1497,20 +1674,26 @@ function applySnapshot(next) {
   }
   $("no-results").hidden =
     !ready || !next.loaded || next.count > 0 || next.pending;
-  $("startup-state").hidden = ready;
-  $("startup-phase").textContent =
-    next.startup?.failure || localizer.text(next.startup?.indexed
-      ? "可搜索当前素材库，点击结果即可试听。"
-      : "正在恢复完整列表，可先输入关键词。");
-  if (next.startup?.quickSearch && !previous?.startup?.quickSearch)
-    action(requestQuickSearch)(quickDraft ?? $("search").value, quickDraft !== null);
-  if (next.startup && !next.startup.quickSearch && previous?.startup?.quickSearch) {
+  if (next.startup && !previous?.startup) {
+    ++pageSequence;
+    $("result-scroll").scrollTop = 0;
+    setQuickPage();
+  }
+  if (ready && page?.early && previous &&
+      ["activeTab","view","search","root","libraryId","collectionId","category","catid","statusFilter","sortMode","sortDescending"]
+        .some((field) => next[field] !== previous[field]))
+    setQuickPage();
+  const readerStarted = !previous?.startup?.quickSearch || previous.startup.failure;
+  if (next.startup?.quickSearch && !next.startup.failure &&
+      (quickDraft !== null ? readerStarted : next.startup.browseReady && (readerStarted || !previous?.startup?.browseReady)))
+    action(requestQuickSearch)(quickDraft ?? "", quickDraft !== null);
+  if (next.startup && (next.startup.failure ||
+      (!next.startup.quickSearch && previous?.startup?.quickSearch))) {
     ++quickSequence;
-    $("startup-hits").replaceChildren();
+    setQuickPage();
   }
   if ((previous?.startup || (!previous && quickDraft !== null)) && ready) {
     ++quickSequence;
-    $("startup-hits").replaceChildren();
     if (quickDraft !== null && next.search !== quickDraft)
       action(command)("catalog.query", {search: quickDraft, view: "all"});
     quickDraft = null;
@@ -1618,9 +1801,7 @@ function applySnapshot(next) {
   if (next.autoPreview !== undefined)
     $("auto-preview").checked = next.autoPreview;
   $("scope-label").textContent = next.readOnly ? "只读保护" : "";
-  $("catalog-switch").textContent = next.catalogScope?.kind === "soundminer"
-    ? `Soundminer · ${next.catalogScope.name}`
-    : localizer.text("PRS 原有库");
+  renderCatalogTabs(next);
   if (host.session?.version)
     document.title = `PsyReaSFX ${host.session.version}` +
       (next.catalogScope?.kind === "soundminer" ? ` · ${next.catalogScope.name}` : "");
@@ -1654,7 +1835,8 @@ function applySnapshot(next) {
     refreshPage = true;
   if (
     ready &&
-    (!previous || previous.startup || previous.revision !== next.revision)
+    (!previous || previous.startup || previous.revision !== next.revision ||
+      (page?.early && previous.pending && !next.pending))
   )
     refreshPage = true;
   if (previous && previous.activeTab !== next.activeTab) {
@@ -1708,7 +1890,8 @@ function applySnapshot(next) {
   if (
     JSON.stringify(previous?.rowAppearance) !==
       JSON.stringify(next.rowAppearance) ||
-    previous?.artworkEnabled !== next.artworkEnabled
+    previous?.artworkEnabled !== next.artworkEnabled ||
+    (page?.early && (previous?.playing !== next.playing || previous?.previewPath !== next.previewPath))
   )
     renderRows();
   if (
@@ -1717,6 +1900,24 @@ function applySnapshot(next) {
     previous?.playedCount !== next.playedCount
   )
     refreshPage = true;
+  if (restored && ready && (!next.pending || next.count * prefs.rowHeight >= restored.top + $("result-scroll").clientHeight)) {
+    if (restored.tab === next.activeTab) {
+      $("result-space").style.height = `${next.count * prefs.rowHeight}px`;
+      $("result-scroll").scrollTop = restored.top;
+      $("result-scroll").scrollLeft = restored.left;
+      if (restored.query === next.search) $("search").value = restored.searchDraft;
+      if (restored.path === next.selected?.path) {
+        zoomStart = restored.zoomStart;
+        zoomEnd = restored.zoomEnd;
+      }
+    }
+    for (const item of root.querySelectorAll("[data-inspector]"))
+      item.classList.toggle("active", item.dataset.inspector === inspectorTab);
+    if (inspectorTab === "transfer") renderInspector();
+    $("sources").scrollTop = restored.sidebarTop;
+    $("inspector-body").scrollTop = restored.inspectorTop;
+    restored = null;
+  }
   if (refreshPage) requestPage();
   $("asset-name").textContent = next.selected?.name || "选择一个声音";
   $("asset-info").textContent = next.selected
@@ -1762,7 +1963,7 @@ function detailWaveKey(selected) {
 async function requestDetailWave(retry = false, attempt = 0) {
   const selected = snapshot?.selected;
   const sequence = ++waveSequence;
-  clearTimeout(waveRetry);
+  stopTimer(waveRetry);
   waveRetry = null;
   wavePending = Boolean(selected);
   if (!selected) {
@@ -1777,7 +1978,8 @@ async function requestDetailWave(retry = false, attempt = 0) {
     });
     if (sequence !== waveSequence || snapshot?.selected?.path !== result.path)
       return;
-    if (result.overview && (!detailWave || detailWave.overview))
+    if (result.overview?.peaks?.length && (!detailWave ||
+        (detailWave.overview && result.overview.peaks.length > (detailWave.peaks?.length || 0))))
       detailWave = { ...result.overview, overview: true };
     if (result.waveform) {
       detailWave = result.waveform;
@@ -1792,7 +1994,7 @@ async function requestDetailWave(retry = false, attempt = 0) {
     waveStatus = result.status || null;
     drawDetail();
     if (!result.waveform && !waveFailure)
-      waveRetry = setTimeout(
+      waveRetry = later(
         () => requestDetailWave(false, attempt + 1),
         [60, 100, 180, 300][Math.min(attempt, 3)],
       );
@@ -1948,6 +2150,7 @@ function drawDetail() {
   paintPlayheads(performance.now());
   if (!rect.width || !rect.height) return;
   const ratio = Math.min(devicePixelRatio || 1, 2);
+  const hasPeaks = Boolean(detailWave?.peaks?.length || detailWave?.channels?.some((channel) => channel.length));
   const paintKey = JSON.stringify([
     rect.width,
     rect.height,
@@ -1962,8 +2165,8 @@ function drawDetail() {
     regionDrag?.start,
     regionDrag?.current,
     waveFailure,
-    wavePending,
-    waveStatus,
+    !hasPeaks && wavePending,
+    !hasPeaks && waveStatus,
     prefs.language,
     prefs.theme,
     prefs.accentColor,
@@ -2000,8 +2203,9 @@ function drawDetail() {
   let pendingText = localizer.text(waveLabels[waveStatus?.phase] || waveLabels.cache);
   if (waveStatus?.phase === "decode" && Number.isFinite(waveStatus.progress))
     pendingText += ` ${Math.round(Math.max(0, Math.min(1, waveStatus.progress)) * 100)}%`;
-  $("wave-status").hidden = Boolean(detailWave) && !waveFailure && !wavePending;
-  $("wave-retry").hidden = (!waveFailure && !wavePending) || !snapshot?.selected;
+  $("wave-status").hidden = hasPeaks && !waveFailure;
+  $("wave-retry").hidden = !snapshot?.selected || (!waveFailure && (hasPeaks || !wavePending));
+  $("wave-area").classList.toggle("has-overview-error", hasPeaks && Boolean(waveFailure));
   $("wave-status").textContent = snapshot?.selected
     ? waveFailure || pendingText
     : "等待选择素材";
@@ -2758,7 +2962,8 @@ function positionPopover() {
   pop.style.top = `${Math.max(8, Math.min(rect.bottom + 5, innerHeight - size.height - 8))}px`;
   positionSubmenus();
 }
-new ResizeObserver(positionPopover).observe($("popover"));
+const popoverObserver = new ResizeObserver(positionPopover);
+popoverObserver.observe($("popover"));
 function popover(anchor, content, actionMenu = false) {
   const pop = $("popover");
   closeMenuAfter(-1);
@@ -2781,7 +2986,7 @@ function toggle(label, checked, callback) {
 }
 
 function closeMenuAfter(level) {
-  clearTimeout(menuHoverTimer);
+  stopTimer(menuHoverTimer);
   while (menuFrames.length > level + 1) {
     const frame = menuFrames.pop();
     frame.observer?.disconnect();
@@ -2820,7 +3025,7 @@ function menuPanel(entries, level, anchor, title) {
   }
   const frame = { panel, anchor };
   menuFrames[level] = frame;
-  panel.onpointerenter = () => clearTimeout(menuHoverTimer);
+  panel.onpointerenter = () => stopTimer(menuHoverTimer);
   panel.onscroll = () => closeMenuAfter(level);
   for (const entry of entries) {
     if (!entry) {
@@ -2833,7 +3038,7 @@ function menuPanel(entries, level, anchor, title) {
     item.append(node("span", null, label));
     const submenu = Array.isArray(callback);
     const expand = (focus = false) => {
-      clearTimeout(menuHoverTimer);
+      stopTimer(menuHoverTimer);
       if (menuFrames[level + 1]?.anchor !== item) {
         closeMenuAfter(level);
         const child = menuPanel(callback, level + 1, item);
@@ -2854,8 +3059,8 @@ function menuPanel(entries, level, anchor, title) {
     item.disabled = !enabled;
     item.onpointerenter = (event) => {
       if (event.pointerType === "touch" || !enabled) return;
-      clearTimeout(menuHoverTimer);
-      menuHoverTimer = setTimeout(
+      stopTimer(menuHoverTimer);
+      menuHoverTimer = later(
         () => (submenu ? expand() : closeMenuAfter(level)),
         180,
       );
@@ -3123,13 +3328,13 @@ let tasksHoverTimer,
 const activityButton = $("activity-status"),
   taskPanel = $("task-panel");
 function clearTaskTimers() {
-  clearTimeout(tasksHoverTimer);
-  clearTimeout(tasksLeaveTimer);
+  stopTimer(tasksHoverTimer);
+  stopTimer(tasksLeaveTimer);
 }
 function showTaskHover() {
   clearTaskTimers();
-  tasksHoverTimer = setTimeout(() => {
-    if (!document.querySelector("dialog[open]")) {
+  tasksHoverTimer = later(() => {
+    if (!root.querySelector("dialog[open]")) {
       taskPanel.showPopover();
       positionTasks();
     }
@@ -3137,7 +3342,7 @@ function showTaskHover() {
 }
 function leaveTasks() {
   clearTaskTimers();
-  tasksLeaveTimer = setTimeout(() => {
+  tasksLeaveTimer = later(() => {
     if (
       !tasksPinned &&
       !activityButton.matches(":hover") &&
@@ -3170,36 +3375,37 @@ $("task-panel").addEventListener("toggle", (event) => {
     clearTaskTimers();
   }
 });
-new ResizeObserver(() => {
+const taskObserver = new ResizeObserver(() => {
   if (taskPanel.matches(":popover-open")) positionTasks();
-}).observe(taskPanel);
-window.addEventListener("resize", positionTasks);
-$("catalog-switch").onclick = () => openSoundminerCatalogs(command);
+});
+taskObserver.observe(taskPanel);
+listen(window, "resize", positionTasks);
+$("catalog-switch").onclick = () => openSoundminerCatalogs(command, root);
 $("clear-query").onclick = action(() => {
   $("search").value = "";
   return query({ search: "" });
 });
 $("toast-close").onclick = () => {
   $("toast").hidden = true;
-  clearTimeout(reportTimer);
+  stopTimer(reportTimer);
 };
-for (const button of document.querySelectorAll("[data-rail]"))
+for (const button of root.querySelectorAll("[data-rail]"))
   button.onclick = action(async () => {
     const target = button.dataset.rail;
     openNavigation(target);
     if (["all", "favorites", "previewed"].includes(target))
       await query({ view: target });
   });
-for (const button of document.querySelectorAll("[data-menu]"))
+for (const button of root.querySelectorAll("[data-menu]"))
   button.onclick = () => {
     const selected = Boolean(snapshot?.selected);
     const operate = (actionName) =>
       command("asset.action", { action: actionName });
     const menus = {
       file: [
-        ["选择独立库", () => openSoundminerCatalogs(command)],
+        ["选择独立库", () => openSoundminerCatalogs(command, root)],
         ["添加音效库", () => command("library.add")],
-        ["导入 Soundminer 音效库", () => openSoundminerImport(command)],
+        ["导入 Soundminer 音效库", () => openSoundminerImport(command, root)],
         ["保存当前搜索", saveSearch],
         null,
         [
@@ -3209,9 +3415,9 @@ for (const button of document.querySelectorAll("[data-menu]"))
         ["设置与维护", () => settingsDialog()],
       ],
       library: [
-        ["选择独立库", () => openSoundminerCatalogs(command)],
+        ["选择独立库", () => openSoundminerCatalogs(command, root)],
         ["音效库与来源", () => settingsDialog("libraries")],
-        ["导入 Soundminer 音效库", () => openSoundminerImport(command)],
+        ["导入 Soundminer 音效库", () => openSoundminerImport(command, root)],
         [
           "扫描来源",
           () => command("maintenance", { action: "scan" }),
@@ -3243,7 +3449,7 @@ for (const button of document.querySelectorAll("[data-menu]"))
           () => {
             prefs.right = true;
             applyPreferences();
-            document.querySelector('[data-inspector="metadata"]').click();
+            root.querySelector('[data-inspector="metadata"]').click();
           },
           "",
           selected,
@@ -3648,7 +3854,7 @@ const settings = createSettings({
   renderReview: renderClassificationReview,
   manage: manageItem,
   createCollection,
-  importSoundminer: () => openSoundminerImport(command),
+  importSoundminer: () => openSoundminerImport(command, root),
 });
 function settingsDialog(section) {
   return settings.open(section);
@@ -3790,25 +3996,32 @@ let suggestionSequence = 0;
 let suggestions = [];
 let activeSuggestion = -1;
 const suggestionBox = $("search-suggestions");
+function setQuickPage(result) {
+  const items = Array.isArray(result?.items) ? result.items : [];
+  const total = Number.isSafeInteger(result?.total) ? result.total : null;
+  const content = JSON.stringify([total, items]);
+  if (page?.early && lastPageContent === content) return;
+  page = {early: true, items, total, offset: 0};
+  lastPageKey = null;
+  lastPageContent = content;
+  $("result-space").style.height = `${items.length * prefs.rowHeight}px`;
+  $("result-scroll").setAttribute("aria-rowcount", total ?? -1);
+  $("result-count").textContent = total === null ? "" : `${total.toLocaleString()} 个结果`;
+  renderRows();
+}
+
 async function requestQuickSearch(query, explicit) {
   if (!snapshot?.startup) return;
   if (explicit) quickDraft = query;
   const sequence = ++quickSequence;
-  if (!snapshot.startup.quickSearch && !explicit) return;
+  if (snapshot.startup.failure || (!snapshot.startup.quickSearch && !explicit)) return;
   const result = await command("startup.search", {query, explicit});
   if (!snapshot?.startup || sequence !== quickSequence) return;
-  const buttons = (Array.isArray(result?.items) ? result.items : []).map((asset) => {
-    const button = node("button", "startup-hit", asset.name);
-    button.type = "button";
-    button.title = asset.path;
-    button.onclick = action(() => command("startup.preview", {path: asset.path}));
-    return button;
-  });
-  $("startup-hits").replaceChildren(...buttons);
+  setQuickPage(result);
 }
 function hideSearchSuggestions() {
   ++suggestionSequence;
-  clearTimeout(suggestionTimer);
+  stopTimer(suggestionTimer);
   if (suggestionBox.matches(":popover-open")) suggestionBox.hidePopover();
   $("search").setAttribute("aria-expanded", "false");
   $("search").removeAttribute("aria-activedescendant");
@@ -3830,11 +4043,12 @@ $("search").addEventListener("input", () => {
   if (!snapshot || snapshot.startup) {
     quickDraft = query;
     ++quickSequence;
-    if (snapshot) suggestionTimer = setTimeout(action(() => requestQuickSearch(query, true)), 45);
+    if (page?.early) setQuickPage();
+    if (snapshot) suggestionTimer = later(action(() => requestQuickSearch(query, true)), 45);
     return;
   }
   if (query.trim().length < 2) return;
-  suggestionTimer = setTimeout(
+  suggestionTimer = later(
     action(async () => {
       const result = await command("catalog.suggestions", { query });
       if (
@@ -3907,7 +4121,7 @@ suggestionBox.addEventListener("toggle", (event) => {
     $("search").setAttribute("aria-expanded", "false");
 });
 $("search").addEventListener("blur", () =>
-  setTimeout(() => {
+  later(() => {
     if (
       document.activeElement !== $("search") &&
       !suggestionBox.contains(document.activeElement)
@@ -4047,7 +4261,7 @@ $("audition-more").onclick = action(async () => {
         prefs.right = true;
         applyPreferences();
         persist();
-        document.querySelector('[data-inspector="regions"]').click();
+        root.querySelector('[data-inspector="regions"]').click();
       },
     ],
     [
@@ -4086,10 +4300,10 @@ $("wave-retry").onclick = action(() => requestDetailWave(true));
 $("save-region").onclick = action(saveRegion);
 $("cancel-tasks").onclick = action(() => command("tasks.cancel"));
 $("settings-open").onclick = action(settingsDialog);
-for (const button of document.querySelectorAll("[data-inspector]")) {
+for (const button of root.querySelectorAll("[data-inspector]")) {
   button.onclick = () => {
     inspectorTab = button.dataset.inspector;
-    for (const item of document.querySelectorAll("[data-inspector]"))
+    for (const item of root.querySelectorAll("[data-inspector]"))
       item.classList.toggle("active", item === button);
     renderInspector();
   };
@@ -4098,7 +4312,7 @@ $("transfer-open").onclick = () => {
   prefs.right = true;
   applyPreferences();
   persist();
-  document.querySelector('[data-inspector="transfer"]').click();
+  root.querySelector('[data-inspector="transfer"]').click();
 };
 for (const id of ["add-library", "empty-add"])
   $(id).onclick = action(async () => {
@@ -4241,7 +4455,7 @@ function sendPreviewParameters(values) {
     delete pendingFx[key];
     queuedFx[key] = value;
   }
-  if (!Object.keys(pendingFx).length) clearTimeout(fxTimer);
+  if (!Object.keys(pendingFx).length) stopTimer(fxTimer);
   for (const [label, key] of [["pitch", "pitch"], ["rate", "rate"], ["gain", "gain_db"]]) {
     if (values[key] === undefined) continue;
     $(`fx-${label}`).value = values[key];
@@ -4270,8 +4484,8 @@ for (const [label, key] of [
       // Keep the number field's editing buffer ("-", "-8.", etc.) intact.
       if ($(id).type === "range") $(`fx-${label}-value`).value = value;
       pendingFx[key] = value;
-      clearTimeout(fxTimer);
-      fxTimer = setTimeout(() => {
+      stopTimer(fxTimer);
+      fxTimer = later(() => {
         const values = pendingFx;
         pendingFx = {};
         command("preview.parameters", values).catch(report);
@@ -4472,13 +4686,13 @@ function attachSplitter(element, key, dimension, multiplier) {
   };
 }
 attachSplitter(
-  document.querySelector('[data-resize="left"]'),
+  root.querySelector('[data-resize="left"]'),
   "leftWidth",
   "clientX",
   1,
 );
 attachSplitter(
-  document.querySelector('[data-resize="right"]'),
+  root.querySelector('[data-resize="right"]'),
   "rightWidth",
   "clientX",
   -1,
@@ -4487,7 +4701,8 @@ attachSplitter($("audition-splitter"), "auditionHeight", "clientY", -1);
 // Capture Space before focused buttons perform their default click. One press
 // means one backend toggle, even while a previous state snapshot is in flight.
 let auditionSpaceDown = false;
-window.addEventListener(
+listen(
+  window,
   "keydown",
   (event) => {
     if (
@@ -4501,7 +4716,7 @@ window.addEventListener(
       event.keyCode === 229 ||
       event.defaultPrevented ||
       event.target.closest(
-        'input,textarea,select,[contenteditable]:not([contenteditable="false"]),dialog,#popover',
+        'input,textarea,select,[contenteditable]:not([contenteditable="false"]),dialog,#popover,#catalog-tabs',
       )
     )
       return;
@@ -4515,7 +4730,8 @@ window.addEventListener(
   },
   true,
 );
-window.addEventListener(
+listen(
+  window,
   "keyup",
   (event) => {
     if (event.code !== "Space" || !auditionSpaceDown) return;
@@ -4525,10 +4741,11 @@ window.addEventListener(
   },
   true,
 );
-window.addEventListener("blur", () => {
+listen(window, "blur", () => {
   auditionSpaceDown = false;
 });
-document.addEventListener(
+listen(
+  document,
   "keydown",
   action(async (event) => {
     if (
@@ -4536,7 +4753,7 @@ document.addEventListener(
       event.defaultPrevented ||
       event.repeat ||
       event.isComposing ||
-      event.target.closest("dialog,#popover")
+      event.target.closest("dialog,#popover,#catalog-tabs")
     )
       return;
     if (
@@ -4662,11 +4879,12 @@ function signalActivity(resizing = false) {
     });
 }
 for (const type of ["pointerdown", "keydown", "wheel", "scroll"])
-  document.addEventListener(type, () => signalActivity(), {
+  listen(document, type, () => signalActivity(), {
     passive: true,
     capture: true,
   });
-document.addEventListener(
+listen(
+  document,
   "pointermove",
   (event) => {
     if (event.buttons) signalActivity();
@@ -4679,12 +4897,12 @@ let resizeSettled;
 let viewportKey = "";
 function scheduleResize() {
   if (resizeFrame) return;
-  resizeFrame = requestAnimationFrame(() => {
+  resizeFrame = onFrame(() => {
     resizeFrame = 0;
     drawDetail();
   });
-  clearTimeout(resizeSettled);
-  resizeSettled = setTimeout(() => {
+  stopTimer(resizeSettled);
+  resizeSettled = later(() => {
     // ResizeObserver can fire for both panels in the same native WM_SIZE.
     // Reload only a changed viewport; never rebuild columns/theme per event.
     renderRows();
@@ -4694,7 +4912,7 @@ function scheduleResize() {
 const resizeObserver = new ResizeObserver(scheduleResize);
 resizeObserver.observe($("detail-wave-wrap"));
 resizeObserver.observe($("result-scroll"));
-window.addEventListener("resize", () => {
+listen(window, "resize", () => {
   const key = `${innerWidth}:${innerHeight}:${devicePixelRatio}`;
   if (key === viewportKey) return;
   viewportKey = key;
@@ -4702,7 +4920,7 @@ window.addEventListener("resize", () => {
   layoutAudition();
   scheduleResize();
 });
-document.addEventListener("visibilitychange", () => {
+listen(document, "visibilitychange", () => {
   if (document.hidden) {
     cancelAnimationFrame(playbackFrame);
     playbackFrame = 0;
@@ -4711,24 +4929,26 @@ document.addEventListener("visibilitychange", () => {
     schedulePlayback();
   }
 });
-window.addEventListener("beforeunload", () => {
+function dispose() {
+  persist();
+  lifetime.abort();
+  for (const timer of timers) window.clearTimeout(timer);
+  timers.clear();
+  for (const dialog of root.querySelectorAll("dialog[open]")) dialog.close();
+  closeMenuAfter(-1);
+  popoverObserver.disconnect();
+  taskObserver.disconnect();
   cancelAnimationFrame(playbackFrame);
   cancelAnimationFrame(resizeFrame);
-  clearTimeout(resizeSettled);
   resizeObserver.disconnect();
   localizer.close();
-  clearTimeout(suggestionTimer);
-  clearTimeout(pageRetry);
-  clearTimeout(waveRetry);
-  clearTimeout(fxTimer);
-  persist();
-  host?.close();
+  if (artworkUrl) URL.revokeObjectURL(artworkUrl);
   for (const pending of thumbnailCache.values())
     pending.then((url) => {
       if (url) URL.revokeObjectURL(url);
     });
   thumbnailCache.clear();
-});
+}
 
 async function receiveFolderDrop(payload) {
   if (!payload.files?.length) return;
@@ -4762,7 +4982,7 @@ async function receiveFolderDrop(payload) {
   cancel.onclick = () => dialog.close();
   dialog.append(cancel);
   dialog.onclose = () => dialog.remove();
-  document.body.append(dialog);
+  root.append(dialog);
   dialog.showModal();
 }
 
@@ -4773,7 +4993,7 @@ for (const [id, name] of [
   ["fx-toggle", "fx"],
 ])
   $(id).replaceChildren(icon(name));
-for (const button of document.querySelectorAll("[data-rail]"))
+for (const button of root.querySelectorAll("[data-rail]"))
   button.replaceChildren(
     icon(
       {
@@ -4788,16 +5008,18 @@ for (const button of document.querySelectorAll("[data-rail]"))
     ),
   );
 applyPreferences();
-try {
-  host = await connectHost();
-  if (host.session.catalogScope?.kind === "soundminer" &&
-      /^sm_[0-9a-f]{16}$/i.test(host.session.catalogScope.id)) {
-    preferenceKey += `.${host.session.catalogScope.id}`;
+function connect(scopedHost) {
+  host = scopedHost;
+  const key = workspacePreferenceKey(host.session.catalogScope);
+  if (key !== preferenceKey) {
+    preferenceKey = key;
     prefs = readPreferences(preferenceKey);
     migrateTheme(prefs);
+    localizer.setLanguage(prefs.language);
+    applyPreferences();
   }
+  if (quickDraft !== null) $("search").value = quickDraft;
   preferencesReady = true;
-  applyPreferences();
   if (["dock_patch_required", "shared_read_required"].includes(host.runtime?.status))
     report(host.runtime.notice);
   if (host.session.version) {
@@ -4805,16 +5027,24 @@ try {
     document.title = `PsyReaSFX ${host.session.version}` +
       (host.session.catalogScope?.kind === "soundminer" ? ` · ${host.session.catalogScope.name}` : "");
   }
-  if (host.subscribeDrops)
-    host
-      .subscribeDrops((payload) => receiveFolderDrop(payload).catch(report))
-      .catch((error) => {
-        $("add-library").title =
-          `拖入文件夹暂不可用，可点击添加来源。${error.message}`;
-      });
-  host.addEventListener("state", (event) => applySnapshot(event.detail));
-  if (host.state) applySnapshot(host.state);
-} catch (error) {
-  $("result-count").textContent = "等待宿主";
-  report(error);
+  renderCatalogTabs(host.session);
+}
+if (initialHost) connect(initialHost);
+function remember() {
+  const context = metadataContextKey();
+  if (context && Object.keys(dirtyFields).length)
+    metadataDrafts.set(context, { dirtyFields, originalFields });
+  return {
+    inspectorTab, transferDraft, folderOpen, ucsOpen, tabScroll, metadataDrafts, quickDraft,
+    path: snapshot?.selected?.path, query: snapshot?.search, searchDraft: $("search").value,
+    tab: snapshot?.activeTab, top: $("result-scroll").scrollTop, left: $("result-scroll").scrollLeft,
+    sidebarTop: $("sources").scrollTop, inspectorTop: $("inspector-body").scrollTop, zoomStart, zoomEnd,
+  };
+}
+return {
+  connect, dispose, remember, applySnapshot,
+  drop: (payload) => receiveFolderDrop(payload).catch(report),
+  dropError: (error) => { $("add-library").title = `拖入文件夹暂不可用，可点击添加来源。${error.message}`; },
+  connectionError: (error) => { $("result-count").textContent = "等待宿主"; report(error); },
+};
 }

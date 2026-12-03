@@ -1,4 +1,5 @@
--- Isolated catalog launchers share program files, never mutable catalog data.
+-- Catalogs share the program and WebView, with a separate Lua environment and
+-- persistence root for each library. Older ImGui actions keep their own windows.
 SoundminerCatalog = {}
 
 -- Read matching source records before the sequential import reaches them.
@@ -93,19 +94,27 @@ local function smc_read_manifest(id)
   -- A crash between the two Windows renames can leave the previous manifest
   -- at .bak. The same identity validation applies to both generations.
   if not file and open_code == 2 then file, open_error, open_code = io.open(path .. ".bak", "rb") end
-  if not file then assert(open_code == 2, open_error); return nil end
-  local bytes = file:read(262145) or ""; file:close()
-  assert(#bytes <= 262144, "独立素材库清单过大")
-  local decoded = neural_json_decode(bytes)
-  assert(type(decoded) == "table" and decoded.schema == "PsyReaSFX-Soundminer-Catalog-v1"
-    and decoded.id == id and type(decoded.name) == "string" and #decoded.name > 0 and #decoded.name <= 256
-    and not decoded.name:find("[%z\1-\31]"), "独立素材库清单无效")
+  if not file then
+    if open_code == 2 then return nil end
+    error(catalog_read_error(path, open_error), 0)
+  end
+  local bytes, read_error = file:read(262145)
+  local closed, close_error = file:close()
+  if not bytes or not closed then error(catalog_read_error(path, read_error or close_error), 0) end
+  local ok, decoded
+  if #bytes <= 262144 then ok, decoded = pcall(neural_json_decode, bytes) end
+  if not ok or type(decoded) ~= "table" or decoded.schema ~= "PsyReaSFX-Soundminer-Catalog-v1"
+    or decoded.id ~= id or type(decoded.name) ~= "string" or #decoded.name == 0 or #decoded.name > 256
+    or decoded.name:find("[%z\1-\31]") then
+    error(catalog_read_error(path, translate_ui_text("独立素材库清单无效")), 0)
+  end
   decoded.params = smc_parameters(decoded.params)
   local identity = smc_identity(decoded.params)
   assert(decoded.identity == identity and id == smc_id(identity), "独立素材库身份不匹配")
   assert(type(decoded.consumed) == "boolean", "独立素材库导入标记无效")
   return decoded
 end
+SoundminerCatalog.read_manifest = smc_read_manifest
 
 local function smc_write(path, bytes)
   local writer, reason = atomic_file_writer(path)
@@ -199,6 +208,7 @@ end
 
 function SoundminerCatalog.activate(id)
   assert(id == "prs" or smc_valid_id(id), "无效的独立素材库标识")
+  if CatalogWindow then return CatalogWindow.activate(id) end
   if smc_focus(id) then return { opened = true, reused = true, id = id } end
   if id == "prs" then smc_launch(SCRIPT_FILE)
   else
@@ -226,12 +236,180 @@ function SoundminerCatalog.open(params)
       name = smc_name(inspected.name), params = normalized, importState = "pending", consumed = false }
     assert(manifest.name ~= "" and not manifest.name:find("[%z\1-\31]"), "Soundminer 数据库名称无效")
     HostApi.RecursiveCreateDirectory(smc_root(id), 0)
-    smc_wrapper(manifest)
+    local path = smc_wrapper(manifest)
     smc_save_manifest(manifest)
+    if CatalogWindow and type(HostApi.AddRemoveReaScript) == "function" then
+      HostApi.AddRemoveReaScript(true, 0, path, true)
+    end
   end
-  local opened = SoundminerCatalog.activate(id)
+  local opened = CatalogWindow and CatalogWindow.activate(id, manifest) or SoundminerCatalog.activate(id)
   opened.started, opened.isolated, opened.name = true, true, manifest.name
   return opened
+end
+
+function start_catalog_window()
+  local shell = { active_id = "prs", epoch = 1, sessions = {}, order = {"prs"},
+    window = WebUI.window, key = WebUI.key, runtime_policy = WebUI.runtime_policy, outbox = WebUI.outbox }
+  shell.sessions.prs = { id = "prs", kind = "prs", name = "PRS", env = _ENV }
+  local section, layout_key = "PsyReaSFX.Web", shell.key .. "|tabs"
+
+  function shell.tabs()
+    local tabs = {}
+    for _, id in ipairs(shell.order) do
+      local tab = shell.sessions[id]
+      tabs[#tabs + 1] = { id = id, kind = tab.kind, name = tab.name }
+    end
+    return tabs
+  end
+
+  local function save_layout()
+    reaper.SetExtState(section, layout_key, neural_json_encode({ active = shell.active_id, tabs = shell.tabs() }), true)
+  end
+
+  local function attach(manifest)
+    local env = { CatalogWindow = shell, PRS_SOUNDMINER_CONTEXT = manifest }
+    -- Never fall through to the PRS environment: mutable module globals such as
+    -- Jobs, AppState, SoundminerMedia and the JSON decoder must bind per catalog.
+    for _, name in ipairs({ "_VERSION", "assert", "collectgarbage", "coroutine", "debug", "dofile",
+      "error", "getmetatable", "gfx", "io", "ipairs", "load", "loadfile", "math", "next", "os",
+      "package", "pairs", "pcall", "print", "rawequal", "rawget", "rawlen", "rawset", "reaper",
+      "require", "select", "setmetatable", "string", "table", "tonumber", "tostring", "type",
+      "utf8", "warn", "xpcall" }) do env[name] = _ENV[name] end
+    env._G = env
+    local run, reason = loadfile(SCRIPT_FILE, "t", env)
+    assert(run, reason)
+    run()
+    return env
+  end
+
+  local function switch(id)
+    local previous, next_env = shell.sessions[shell.active_id].env, shell.sessions[id].env
+    if id ~= shell.active_id then
+      previous.WebUI.suspend()
+      next_env.WebUI.taskbar_hwnd = previous.WebUI.taskbar_hwnd
+      shell.active_id, shell.epoch = id, shell.epoch + 1
+    end
+    next_env.WebUI.last_snapshot, next_env.WebUI.next_publish, next_env.WebUI.next_taskbar = nil, 0, nil
+  end
+
+  function shell.activate(id, manifest)
+    local tab = shell.sessions[id]
+    local reused = tab and tab.env ~= nil or false
+    if not reused then
+      if not manifest then
+        local active = shell.sessions[shell.active_id].env
+        manifest = active.SoundminerCatalog.read_manifest(id)
+        if not manifest then error(active.translate_ui_text("独立素材库不存在"), 0) end
+      end
+      local env = attach(manifest)
+      if not tab then
+        tab = { id = id, kind = "soundminer" }
+        shell.sessions[id], shell.order[#shell.order + 1] = tab, id
+      end
+      tab.name, tab.env = manifest.name, env
+    elseif manifest then
+      local env, options = tab.env, tab.env.PsyReaSFXScope.params
+      if options.cachePath ~= manifest.params.cachePath or options.waveforms ~= manifest.params.waveforms then
+        env.SoundminerImport.close_wave_sources()
+        env.PsyReaSFXScope.params, env.SoundminerImport.wave_params = manifest.params, manifest.params
+      end
+    end
+    local changed = shell.active_id ~= id
+    switch(id)
+    if changed then save_layout() end
+    return { opened = true, reused = reused, id = id, catalogEpoch = shell.epoch }
+  end
+
+  function shell.close(id)
+    assert(smc_valid_id(id), "无效的独立素材库标识")
+    local tab = shell.sessions[id]
+    if not tab then return { closed = true, id = id } end
+    if tab.env then tab.env.catalog_prepare_close() end
+    if shell.active_id == id then switch("prs") end
+    if tab.env then tab.env.cleanup() end
+    shell.sessions[id] = nil
+    for index, item in ipairs(shell.order) do
+      if item == id then table.remove(shell.order, index); break end
+    end
+    shell.sessions[shell.active_id].env.WebUI.next_publish = 0
+    save_layout()
+    return { closed = true, id = id, catalogEpoch = shell.epoch }
+  end
+
+  -- Restore lightweight tab descriptors. Only the active catalog loads its
+  -- manifest/runtime, and other indexes are untouched until their tab is used.
+  function shell.external_request()
+    local id = reaper.GetExtState(section, shell.key .. "|activate")
+    if not id or id == "" then return end
+    reaper.DeleteExtState(section, shell.key .. "|activate", false)
+    return smc_valid_id(id) and id or nil
+  end
+
+  function shell.restore()
+    local encoded = reaper.GetExtState(section, layout_key)
+    local ok, layout
+    if type(encoded) == "string" and #encoded > 0 and #encoded <= 262144 then
+      ok, layout = pcall(neural_json_decode, encoded)
+    end
+    if ok and type(layout) == "table" and type(layout.tabs) == "table" then
+      for _, tab in ipairs(layout.tabs) do
+        if type(tab) == "table" and smc_valid_id(tab.id) and not shell.sessions[tab.id]
+          and type(tab.name) == "string" and #tab.name > 0 and #tab.name <= 256
+          and not tab.name:find("[%z\1-\31]") then
+          shell.sessions[tab.id] = { id = tab.id, kind = "soundminer", name = tab.name }
+          shell.order[#shell.order + 1] = tab.id
+        end
+      end
+    end
+    local id = shell.external_request() or (ok and type(layout) == "table"
+      and shell.sessions[layout.active] and layout.active)
+    if id and id ~= "prs" then
+      local opened, reason = pcall(shell.activate, id)
+      if not opened then set_status(tostring(reason), true) end
+    end
+  end
+
+  function shell.frame()
+    if not reaper.ReaWeb_IsOpen(shell.window) then
+      for _, tab in pairs(shell.sessions) do
+        if tab.env then tab.env.AppState.apply({ open = false, clean_shutdown_requested = true }) end
+      end
+      return false
+    end
+    local requested = shell.external_request()
+    if requested then
+      local ok, reason = pcall(shell.activate, requested)
+      if not ok then shell.sessions[shell.active_id].env.set_status(tostring(reason), true) end
+    end
+    shell.sessions[shell.active_id].env.webview_receive()
+    local active = shell.sessions[shell.active_id].env
+    active.catalog_frame()
+    -- Keep saves and retired audio handles moving without running the full
+    -- import/scan/waveform scheduler for every tab on each REAPER defer.
+    local now = reaper.time_precise()
+    if #shell.order > 1 and now >= (shell.next_background or 0) then
+      shell.next_background = now + 0.04
+      shell.background_index = (shell.background_index or 0) % #shell.order + 1
+      local env = shell.sessions[shell.order[shell.background_index]].env
+      if env and env ~= active then env.catalog_background_frame() end
+    end
+    return active.AppState.get("open")
+  end
+
+  function shell.shutdown()
+    -- A failure closing one library should not strand another library's
+    -- writers or the actual native window. Close the owner last.
+    local first_error
+    for index = #shell.order, 1, -1 do
+      local env = shell.sessions[shell.order[index]].env
+      if env then
+        local ok, reason = pcall(env.cleanup)
+        if not ok and not first_error then first_error = reason end
+      end
+    end
+    if first_error then error(first_error, 0) end
+  end
+  return shell
 end
 
 local function smc_current_manifest()

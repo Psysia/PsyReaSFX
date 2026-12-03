@@ -5,8 +5,8 @@ const el = (tag, text, className) => {
   return element;
 };
 
-export async function openSoundminerCatalogs(command) {
-  if (document.querySelector(".soundminer-dialog")) return;
+export async function openSoundminerCatalogs(command, parent = document.body) {
+  if (parent.querySelector(".soundminer-dialog")) return;
   const dialog = el("dialog", undefined, "soundminer-dialog");
   const status = el("p", "正在读取独立库列表…", "soundminer-status");
   status.setAttribute("role", "status");
@@ -14,14 +14,14 @@ export async function openSoundminerCatalogs(command) {
   const close = el("button", "关闭");
   close.onclick = () => dialog.close();
   const add = el("button", "导入 Soundminer 音效库", "primary");
-  add.onclick = () => { dialog.close(); dialog.remove(); openSoundminerImport(command); };
+  add.onclick = () => { dialog.close(); dialog.remove(); openSoundminerImport(command, parent); };
   const actions = el("div", undefined, "action-row");
   actions.append(add, close);
   dialog.append(el("h2", "选择独立库"),
-    el("p", "每个库独立保存素材、设置和缓存。选择后打开对应窗口；已打开的库会切到前台。", "muted"),
+    el("p", "每个库独立保存素材、设置和缓存。选择素材库即可打开或切换。", "muted"),
     list, status, actions);
   dialog.onclose = () => dialog.remove();
-  document.body.append(dialog);
+  parent.append(dialog);
   dialog.showModal();
   try {
     const result = await command("soundminer.catalog.list");
@@ -66,12 +66,11 @@ export async function openSoundminerCatalogs(command) {
   } catch (error) { status.textContent = String(error.message || error); }
 }
 
-// A single import action opens the source's isolated catalog in its own host instance.
-export async function openSoundminerImport(command) {
-  if (document.querySelector(".soundminer-dialog")) return;
+export async function openSoundminerImport(command, parent = document.body) {
+  if (parent.querySelector(".soundminer-dialog")) return;
   const dialog = el("dialog", undefined, "soundminer-dialog");
   const title = el("h2", "导入 Soundminer 音效库");
-  const help = el("p", "在独立库中读取 Soundminer 数据库及波形缓存，导入后打开对应窗口。可与 Soundminer 同时运行；数据库正在写入时暂停本次导入。", "muted");
+  const help = el("p", "以只读方式导入 Soundminer 数据库和波形缓存。导入后打开对应素材库。Soundminer 可以继续运行，数据库写入时 PRS 会暂停导入。", "muted");
   const status = el("p", "正在查找 Soundminer 音效库…", "soundminer-status");
   status.setAttribute("role", "status");
   const select = el("select");
@@ -174,7 +173,7 @@ export async function openSoundminerImport(command) {
     } finally { busy = false; }
   };
   start.disabled = true;
-  document.body.append(dialog);
+  parent.append(dialog);
   dialog.showModal();
   const discoveryGeneration = inspecting;
   try {

@@ -39,6 +39,16 @@
 
 ## 验证证据
 
+### V7 的列表和波形 / V7 result lists and waveforms
+
+V7 的“切换本地库时显示全部”设置控制切换后是否展示整库结果。本机样本启用了此项。现有记录表明打开索引与后来扫描音频目录是两个独立操作。首屏行数、预读距离及精确绘制时序仍未知。[Soundminer 设置说明](https://info.soundminer.com/docs/prefs-general)
+
+V7 提供为所选素材预缓存或重建波形的命令。本机 V7.0.0.278 包含按路径哈希在 `overviews` 中取单条记录的查询。配合上文的缓存样本，可以解释已有波形时为什么能直接显示概览。首次生成的时机取决于工作流程，已有记录不足以确定每种本地库的生成时机。[Soundminer 缓存说明](https://info.soundminer.com/docs/faq) · [维护工具](https://info.soundminer.com/docs/hammer-wrench)
+
+Soundminer V7 has a preference to display all records when switching local databases. It was enabled in the inspected installation. The log distinguishes opening an index from a later audio-directory scan. First-page size, read-ahead distance and the timing of the first paint are unknown. [Soundminer General preferences](https://info.soundminer.com/docs/prefs-general)
+
+V7 offers commands to precache or rebuild waveforms. The inspected 7.0.0.278 binary contains a single-row lookup against `overviews` keyed by the path hash. The cache samples above show how an existing overview can supply a preview. The initial generation time for every local-database workflow remains unverified. [Soundminer FAQ](https://info.soundminer.com/docs/faq) · [Maintenance tools](https://info.soundminer.com/docs/hammer-wrench)
+
 ### Beta 8 原生读取验证 / Native reader verification
 
 REA 检查了 V7 素材库的普通元数据表及独立全文索引，并检查了真实波形缓存中目标表及唯一索引的副本。大库另以 SQLite 查询计划核对，波形查找使用 `fphash`。证据来自文件结构与配置；Soundminer 内部 UI 调用顺序未作动态跟踪。
@@ -53,9 +63,12 @@ REA inspected a V7 catalog schema and its separate full-text index, plus an exac
 
 ### PRS 导入行为
 
-入口为 **文件／音效库 → 导入 Soundminer 音效库**，也可从设置中的音效库页打开。自动发现本机 Soundminer 数据目录，或选择独立 `.sqlite` 文件；可指定缓存路径和音频路径前缀映射。每个数据库与路径映射组合创建独立目录 `PsyReaSFX/isolated_soundminer/<id>/data` 和独立运行窗口，索引、设置、播放列表、历史与波形缓存均分开保存。原有 PRS 库继续使用原目录。不同库即使引用同一音频，也各自保存元数据，不合并、不互相覆盖；源数据库和音频不移动。
+入口为 **文件／音效库 → 导入 Soundminer 音效库**，也可从设置中的音效库页打开。自动发现本机 Soundminer 数据目录，或选择独立 `.sqlite` 文件；可指定缓存路径和音频路径前缀映射。每个数据库与路径映射组合创建独立目录 `PsyReaSFX/isolated_soundminer/<id>/data` ，索引、设置、播放列表、历史与波形缓存均分开保存。原有 PRS 库继续使用原目录。不同库即使引用同一音频，也各自保存元数据，不合并、不互相覆盖；源数据库和音频不移动。
 
-窗口右上角显示当前库名称；点击它或菜单中的 **选择独立库** 可打开对应窗口，已打开的库直接切到前台。重新选择同一个数据库与路径映射会打开已保存的独立库；首次导入在该窗口后台开始。取消或失败后可从当前库的 **继续导入** 补全，保留已经导入的素材。程序更新共用安装的运行脚本，独立库不复制旧版程序。
+窗口右上角显示当前库名称。通过 **选择独立库** 打开同窗标签页，已打开的库直接切回原标签。重新选择同一个数据库与路径映射会打开已保存的独立库；首次导入在该库后台开始。
+
+From Beta 9, each independent catalog opens as a tab in the same PRS window. Opening a catalog again activates its existing tab. Its settings, edits and cached files use its own data directory.
+取消或失败后可从当前库的 **继续导入** 补全，保留已经导入的素材。程序更新共用安装的运行脚本，独立库不复制旧版程序。
 
 再次选择同一库可修正缓存路径和波形开关，这两项不改变库身份，之后通过 **继续导入** 补全。独立 Soundminer 库禁用自动文件夹监视、自动首次扫描和中断目录扫描恢复，避免把数据库未收录的同目录素材自动加进来；手动操作仍限于当前独立库。
 
