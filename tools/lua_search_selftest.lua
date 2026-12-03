@@ -37,7 +37,7 @@ assert(load(region(core, "function path_is_inside(path, root)", "function invali
 assert(load(region(catalog, "function asset_path_sort_key(asset)", "function invalidate_ucs_counts()")))()
 assert(load(region(runtime, "function ucs_directory_view(view)", "function ucs_category_display_name(")))()
 assert(load(region(runtime, "function search_blob(asset)", "local function cached_sort_text(")))()
-assert(load(region(runtime, "function results_filter_predicate()", "function start_results_rebuild()")))()
+assert(load(region(runtime, "function results_filter_predicate(", "function start_results_rebuild()")))()
 
 -- Reference: the per-asset implementation that preceded the compiled one.
 local function reference_matches_search(asset)

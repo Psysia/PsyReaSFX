@@ -451,9 +451,12 @@ async function main() {
                 },
               };
             if (request.method === "startup.search") {
-              result = request.params.explicit
-                ? {items: [{name: "启动测试.wav", path: "C:/fixture/startup.wav", channels: 2, duration: 3}]}
-                : {total: 39, items: [{name: "已排序.wav", path: "C:/fixture/restored.wav", waveform: {peaks}}]};
+              if (request.params.explicit)
+                result = {items: [{name: "启动测试.wav", path: "C:/fixture/startup.wav", channels: 2, duration: 3}]};
+              else if (stateOverrides.startup?.browseRevision === 0) result = {};
+              else if (stateOverrides.startup?.browseRevision === 2)
+                result = {partial: true, items: [{name: "首条.wav", path: "C:/fixture/first.wav"}]};
+              else result = {total: 39, items: [{name: "已排序.wav", path: "C:/fixture/restored.wav", waveform: {peaks}}]};
             }
             if (request.method === "catalog.page") {
               const offset = request.params.offset;
@@ -1027,6 +1030,15 @@ async function main() {
     assert.equal(await page.locator("#visible-rows .result-row").count(), 0, "scope must be known before browsing");
     assert.equal(await page.locator("#result-count").textContent(), "");
     await page.locator("#search").focus();
+    await page.evaluate(() => window.testSetState({startup: {phase: "读取素材索引", browseReady: true, browseRevision: 0}}));
+    await page.waitForFunction(() => window.testCalls.some(c => c.method === "startup.search" && !c.params.explicit));
+    await page.evaluate(() => window.testSetState({startup: {phase: "读取素材索引", browseReady: true, browseRevision: 2}}));
+    await page.getByText("首条.wav", {exact: true}).waitFor();
+    await page.waitForFunction(() => document.querySelector("#result-count").textContent === "已显示 1 条 · 仍在读取");
+    assert.equal(await page.locator("#result-scroll").getAttribute("aria-rowcount"), "-1");
+    await page.evaluate(() => window.testSetState({language: "en"}));
+    await page.waitForFunction(() => document.querySelector("#result-count").textContent === "1 shown · Loading more");
+    await page.evaluate(() => window.testSetState({language: "zh"}));
     await page.evaluate(() => window.testSetState({startup: {phase: "读取素材索引", quickSearch: true, browseReady: true}}));
     await page.getByText("已排序.wav", {exact: true}).waitFor();
     assert.equal(await page.locator("#visible-rows [role=gridcell]").count(), await page.locator("#column-head > *").count());
@@ -1036,6 +1048,8 @@ async function main() {
     await page.locator("#search").fill("启动");
     await page.waitForFunction(() => window.testCalls.some(c => c.method === "startup.search" && c.params.query === "启动"));
     const earlyRow = page.locator('#visible-rows [data-path="C:/fixture/startup.wav"]');
+    await earlyRow.waitFor();
+    await page.evaluate(() => window.testSetState({search: "启动"}));
     await earlyRow.locator(".result-cell.name").click();
     await page.waitForFunction(() => window.testCalls.some(c => c.method === "startup.preview" && c.params.path === "C:/fixture/startup.wav"));
     await earlyRow.focus();
@@ -1044,6 +1058,7 @@ async function main() {
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => window.testCalls.filter(c => c.method === "startup.preview" && c.params.path === "C:/fixture/startup.wav").length === 2);
     await page.locator("#search").fill("");
+    await page.evaluate(() => window.testSetState({search: undefined}));
     await page.screenshot({ path: path.join(output, "beta10-startup.png") });
     assert(
       await page.locator("#play").isDisabled(),

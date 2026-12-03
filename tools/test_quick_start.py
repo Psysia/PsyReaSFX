@@ -1,4 +1,4 @@
-"""Time the packaged Lua entry through its first indexed RPC reply with a fixture host."""
+"""Time automatic cold browsing and indexed search through first PCM in the packaged runtime."""
 import argparse
 import ctypes as C
 import json
@@ -14,6 +14,11 @@ def main():
     parser.add_argument("package", type=Path)
     parser.add_argument("--lua-dll", required=True, type=Path)
     args = parser.parse_args()
+    for automatic in (True, False):
+        run_case(args, automatic)
+
+
+def run_case(args, automatic):
     package = args.package.resolve()
     rows = 50000
     with tempfile.TemporaryDirectory(prefix="prs-quick-start-") as tmp:
@@ -32,22 +37,34 @@ def main():
         qclose = api("API_PRS_Quick_Close", C.c_bool, I, C.c_bool)
         offsets = []
         with database.open("wb") as f:
-            f.write(b"path\tname\tduration\tchannels\tdescription\tlibrary\n")
+            f.write(b"path\tname\tduration\tchannels\tdescription\tlibrary\tready\n")
             for i in range(rows):
                 name = f"field {i}" if i < rows-1 else "needle"
-                path = str(wav) if i==rows-1 else f"C:/synthetic/{i}.wav"
-                row = f"{path}\t{name}\t1\t2\tfixture description\tFixture library"
+                path = str(wav) if not automatic and i==rows-1 else f"C:/synthetic/{i}.wav"
+                if automatic and i < 4:
+                    name = ["000 field deleted", "000 field pending", "unrelated sound", "001 field audition"][i]
+                    if i == 3:
+                        path = str(wav)
+                ready = int(automatic and i != 1)
+                row = f"{path}\t{name}\t1\t2\tfixture description\tFixture library\t{ready}"
                 offsets.append((str(f.tell()).encode(), row.lower().encode()))
                 f.write(row.encode()+b"\n")
         identity = 1  # same synthetic stat as lua_shared_readonly_fixture.lua
         for byte in str(database).encode():
             identity = (identity * 31 + byte) & 0x7fffffff
         sig = f"{identity}|0|{database.stat().st_size}".encode()
-        index = qopen(b"prs", sig, True)
-        assert index
-        for offset, body in offsets:
-            assert qadd(index, offset, body)
-        assert qclose(index, True)
+        if automatic:
+            tab = {"schema": 1, "sequence": 1, "active": 1, "tabs": [
+                {"id": 1, "number": 1, "context": {"view": "all", "search": "field", "sort_mode": "name"}}
+            ]}
+            (database.parent / "config.tsv").write_text(
+                "setting\tworkspace_tabs_json\t" + json.dumps(tab) + "\n", encoding="utf-8")
+        else:
+            index = qopen(b"prs", sig, True)
+            assert index
+            for offset, body in offsets:
+                assert qadd(index, offset, body)
+            assert qclose(index, True)
 
         lua = C.CDLL(str(args.lua_dll.resolve()))
         def fn(name, result, *params):
@@ -118,7 +135,7 @@ def main():
         bind("fixture_pcm",first_pcm)
         # Use the same simulated REAPER API as the headless backend regression.
         setup = Path("tools/lua_webview_selftest.lua").read_text(encoding="utf-8").split("assert(loadfile(entry))()",1)[0]
-        script = "arg={" + ",".join(json.dumps(str(p),ensure_ascii=False) for p in
+        script = "local automatic=" + ("true" if automatic else "false") + "\narg={" + ",".join(json.dumps(str(p),ensure_ascii=False) for p in
                 (package/"PsyReaSFX_Runtime.lua",resource)) + "}\n" + setup + """
 reaper.RecursiveCreateDirectory, reaper.time_precise = fixture_mkdir, fixture_clock
 reaper.PRS_Quick_Open, reaper.PRS_Quick_Find, reaper.PRS_Quick_Close = fixture_open,fixture_find,fixture_close
@@ -170,10 +187,28 @@ local function verify_first_page(path)
   raw.search, raw.view = "", "favorites"
   assert(not QuickCatalog.first_page().items, "favorite view leaked an ordinary page")
   raw.view = "all"
-  local journal = assert(io.open(arg[2] .. "/Scripts/PsyReaSFX/index_v3.journal", "wb"))
-  journal:write("fixture revision")
-  journal:close()
+  local journal_path = arg[2] .. "/Scripts/PsyReaSFX/index_v3.journal"
+  local journal = assert(io.open(journal_path, "wb"))
+  local large = assert(encode_asset_journal(0, {"path","description"}, {
+    {op="upsert", values={"C:/synthetic/outside.wav", string.rep("a", 1024 * 1024)}}}))
+  assert(journal:write(large)); assert(journal:close())
   assert(not QuickCatalog.first_page().items, "changed catalog journal leaked the old page")
+  QuickCatalog.finish()
+  QuickCatalog.begin()
+  assert(QuickCatalog.page_reader and not QuickCatalog.reader, "large journal entered bounded text search")
+  assert(not QuickCatalog.start_browse() and not QuickCatalog.first_page().items, "unverified rows exposed")
+  raw.startup_session, raw.results = nil, {first, second}
+  local clock = reaper.time_precise
+  reaper.time_precise = function() return clock() + 2 end
+  QuickCatalog.remember_page()
+  reaper.time_precise, raw.startup_session = clock, original_session
+  QuickCatalog.finish()
+  QuickCatalog.begin()
+  assert(not QuickCatalog.start_browse() and QuickCatalog.first_page().total == 2 and QuickCatalog.asset(path),
+    "an unchanged large journal could not restore its exact first page")
+  journal = assert(io.open(journal_path, "ab"))
+  assert(journal:write("changed")); assert(journal:close())
+  assert(not QuickCatalog.asset(path) and not QuickCatalog.first_page().items, "large journal change leaked rows")
 end
 local incoming, cursor = "", 1
 local function request(id, name, params)
@@ -181,6 +216,13 @@ local function request(id, name, params)
     catalogId=CatalogWindow and CatalogWindow.active_id, catalogEpoch=CatalogWindow and CatalogWindow.epoch})
 end
 reaper.ReaWeb_Receive = function() local message=incoming; incoming=""; return message end
+if automatic then
+  dofile("src/lua/36_asset_journal.lua")
+  local fields = {"path","name","duration","channels","description","library","ready"}
+  local changes = {{op="delete",values={"C:/synthetic/0.wav","","","","","",""}}}
+  local file = assert(io.open(arg[2].."/Scripts/PsyReaSFX/index_v3.journal", "wb"))
+  assert(file:write(assert(encode_asset_journal(0, fields, changes)))); assert(file:close())
+end
 local start = fixture_clock()
 assert(loadfile(entry))()
 for i=1,150 do
@@ -188,20 +230,36 @@ for i=1,150 do
     local m=neural_json_decode(messages[cursor]); cursor=cursor+1
     if m.id=="bench" then
       assert(m.ok, m.error)
-      assert(#m.result.items==1 and m.result.items[1].name=="needle", "native text index returned the wrong row")
-      assert(m.result.items[1].channels == 2 and m.result.items[1].description == "fixture description"
-        and m.result.items[1].library == "Fixture library", "ordinary result columns missing")
+      if automatic then
+        assert(m.result.partial and m.result.total == nil and #m.result.items == 32, "no automatic cold page")
+        assert(m.result.items[1].name == "001 field audition", "deleted, hidden or out-of-scope row leaked")
+        for i=2,#m.result.items do assert(m.result.items[i-1].name <= m.result.items[i].name, "unsorted cold page") end
+      else
+        assert(#m.result.items==1 and m.result.items[1].name=="needle", "native text index returned the wrong row")
+        assert(m.result.items[1].library == "Fixture library")
+      end
+      assert(m.result.items[1].channels == 2 and m.result.items[1].description == "fixture description", "ordinary columns missing")
       assert(AppState.raw.startup_session,"query waited for full startup")
       clicked=fixture_clock();query_ms=(clicked-start)*1000;hydrated=#AppState.raw.assets
       incoming=request("play", "startup.preview", {path=m.result.items[1].path})
     elseif m.id=="play" then
       assert(m.ok and m.result and first_pcm,m.error or "preview did not play")
-      verify_first_page(AppState.raw.preview_path)
-      return neural_json_encode({first_search_reply_ms=query_ms, rows_hydrated=hydrated, total_rows=50000,
+      if automatic then
+        assert(not QuickCatalog.reader.id and hydrated < 50000)
+        local journal=assert(io.open(arg[2].."/Scripts/PsyReaSFX/index_v3.journal", "ab"))
+        journal:write("changed"); journal:close()
+        assert(not QuickCatalog.asset(AppState.raw.preview_path) and not QuickCatalog.first_page().items)
+      else verify_first_page(AppState.raw.preview_path) end
+      return neural_json_encode({mode=automatic and "automatic cold browse" or "indexed explicit search",
+        first_reply_ms=query_ms, rows_hydrated=hydrated, total_rows=50000,
         click_to_pcm_with_simulated_host_ms=(first_pcm-clicked)*1000})
     end
-    if not clicked and m.event=="state" and m.data.startup and m.data.startup.indexed then
-      incoming=request("bench", "startup.search", {query="needle", explicit=true})
+    if not clicked and m.event=="state" and m.data.startup then
+      if automatic and m.data.startup.browseReady and (m.data.startup.browseRevision or 0)>1 then
+        incoming=request("bench", "startup.search", {query="", explicit=false})
+      elseif not automatic and m.data.startup.indexed then
+        incoming=request("bench", "startup.search", {query="needle", explicit=true})
+      end
     end
   end
   fixture_defer(); deferred()

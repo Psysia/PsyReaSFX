@@ -158,15 +158,15 @@ AI 语义搜索是另一个功能，不依赖此包。
 | 通道 | 版本 | 说明 |
 |---|---|---|
 | 正式版 | **0.9.3 WebView** | Windows x64 默认更新版本，保留 Beta 18 的可靠性修复，需要 ReaWebAPI。 |
-| WebView 测试版 | **0.9.4-beta9** | 在同一窗口切换独立 Soundminer 库，启动期间直接浏览可用素材。 |
-| 上一 WebView 测试版 | **0.9.4-beta8** | 可在 ReaPack 的 Versions 菜单中回退。 |
+| WebView 测试版 | **0.9.4-beta10** | 冷启动时也可以先浏览和试听已读到的匹配素材，其余列表在后台加载。 |
+| 上一 WebView 测试版 | **0.9.4-beta9** | 可在 ReaPack 的 Versions 菜单中回退。 |
 | 旧界面测试版 | **0.9.2-beta4** | 可在 Versions 中选择回退。 |
 | 历史稳定版 | **0.9.1 / 0.9.0 / 0.8.5 / 0.7.23** | 保留于 ReaPack Versions 与 GitHub Releases。 |
 | 可选组件 | [PsyReaSFX Neural Similarity][neural-download] | Windows x64 本地神经相似声音检索组件。 |
 
 未安装[神经组件][neural-download]时，PsyReaSFX 仍可使用原有声学相似检索。AI 语义搜索是独立的 API 功能，不会上传用户音频。
 
-**0.9.4 Beta 9 已内置运行组件和试听解码器。** 在 ReaPack 中启用预发布，更新 **PsyReaSFX.lua**，从 Beta 8 更新时，关闭所有 PRS 窗口再打开；从更早版本更新时，完整重启 REAPER 以加载随包组件。离线安装时请先关闭 REAPER，解压 ZIP 后运行 **Install-PsyReaSFX.cmd**。[Beta 9 版本说明](docs/releases/release-notes-webview-0.9.4-beta9.md)
+**0.9.4 Beta 10 已内置运行组件和试听解码器。** 在 ReaPack 中启用预发布，更新 **PsyReaSFX.lua**。从 Beta 8 或 Beta 9 更新时，关闭所有 PRS 窗口再打开。从更早版本更新时，完整重启 REAPER 以加载随包组件。离线安装时请先关闭 REAPER，解压 ZIP 后运行 **Install-PsyReaSFX.cmd**。[Beta 10 版本说明](docs/releases/release-notes-webview-0.9.4-beta10.md)
 
 安装弹窗跟随 Windows 显示语言，中文系统显示中文，其他系统显示英文。
 
