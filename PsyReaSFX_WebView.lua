@@ -1,5 +1,5 @@
 -- @description PsyReaSFX 后台运行（请从 PsyReaSFX.lua 启动）
--- @version 0.9.4-beta8
+-- @version 0.9.4-beta9
 -- @author Psysia
 -- @link https://github.com/Psysia/PsyReaSFX
 -- @maintenance
@@ -216,12 +216,12 @@ local SCRIPT_NAME = "PsyReaSFX"
 -- Display name shown in the title bar, About page and splash. The release build
 -- derives it from @version (tools/Build-LuaRelease.ps1) and
 -- tools/Test-ReaPackVersionPolicy.ps1 fails when this literal disagrees.
-local VERSION = "0.9.4 Beta 8"
+local VERSION = "0.9.4 Beta 9"
 -- Official release provenance. This carries no user identifier and never phones home.
 local RELEASE_PROVENANCE = {
   project = "Psysia/PsyReaSFX",
-  release_id = "PsyReaSFX/0.9.4-beta8",
-  source_sha256 = "d657fa7e75c8c27c284ec59d1e5aa3f250cf816a5349aaec1fed27f79c74e938",
+  release_id = "PsyReaSFX/0.9.4-beta9",
+  source_sha256 = "dc120179f0b10795ca91182566dc4a2f38dd3f0dbf57adbff37cfa8876817f9b",
   license = "PsyReaSFX Free Use and No Redistribution License 1.1",
   official_url = "https://github.com/Psysia/PsyReaSFX"
 }
@@ -380,6 +380,27 @@ if PRS_SOUNDMINER_CONTEXT ~= nil then
     and context_path(context.params.cachePath, true) and type(context.params.waveforms) == "boolean"
     and ((context.params.oldPrefix == "") == (context.params.newPrefix == ""))
   if not valid then error("Invalid isolated Soundminer catalog context", 0) end
+  if WEBVIEW_MODE and not CatalogWindow then
+    -- An existing Open-Catalog.lua action can run in its own REAPER Lua VM.
+    -- Hand the requested identity to the canonical window before opening data.
+    local key = SCRIPT_FILE:gsub("\\", "/")
+    if reaper.GetOS():match("^Win") then key = key:lower() end
+    local section, request_key = "PsyReaSFX.Web", key .. "|activate"
+    reaper.SetExtState(section, request_key, context.id, false)
+    local window = tonumber(reaper.GetExtState(section, key))
+    if window and reaper.ReaWeb_IsOpen and reaper.ReaWeb_IsOpen(window) then
+      if reaper.ReaWeb_Show then reaper.ReaWeb_Show(window) end
+      if reaper.ReaWeb_Focus then reaper.ReaWeb_Focus(window) end
+    else
+      local action = reaper.AddRemoveReaScript and reaper.AddRemoveReaScript(true, 0, SCRIPT_FILE, true)
+      if not action or action == 0 or not reaper.Main_OnCommand then
+        reaper.DeleteExtState(section, request_key, false)
+        error("无法打开 PRS 主窗口 / Could not open the PRS window", 0)
+      end
+      reaper.Main_OnCommand(action, 0)
+    end
+    return
+  end
   local root = BASE_DATA_DIR .. SEP .. "isolated_soundminer" .. SEP .. context.id
   DATA_DIR = root .. SEP .. "data"
   -- A new isolated catalog must never inherit legacy PRS roots or preferences.
@@ -1322,6 +1343,11 @@ I18N_EN = {
   ["正在读取 Soundminer 音效库…"] = "Reading Soundminer library…",
   ["导入 Soundminer 音效库"] = "Import Soundminer library",
   ["选择 Soundminer 数据库"] = "Choose Soundminer database",
+  ["素材库已切换，请重试"] = "The active catalog has changed. Try again in the current tab.",
+  ["请等密钥保存完成后再关闭素材库"] = "Wait for the API key to finish saving, then close the catalog.",
+  ["无法读取素材库数据，请检查文件和权限后重新打开素材库"] = "Could not read catalog data. Check the file and its permissions, then reopen the catalog.",
+  ["独立素材库清单无效"] = "The catalog manifest is invalid.",
+  ["独立素材库不存在"] = "This catalog is unavailable. Open the catalog selector to choose another.",
   ["拖动时预览，松开后应用；字体、行高、列宽和试听控件联动。"] = "Preview while dragging, apply on release. Font, rows, columns and audition controls scale together.",
   ["拖动时仅预览字号，松开后统一应用布局；支持 ±1 精调，Ctrl+单击滑块可输入整数。"] = "Dragging previews the font only; release to apply the layout. Use ±1 to fine-tune or Ctrl-click the slider to type an integer.",
   ["字体与导航"] = "Font & navigation",
@@ -6606,6 +6632,11 @@ function is_persistence_schema_fields(fields)
     and fields[1] == PERSISTENCE_SCHEMA_MAGIC
 end
 
+function catalog_read_error(path, reason)
+  return translate_ui_text("无法读取素材库数据，请检查文件和权限后重新打开素材库")
+    .. " · " .. path .. (reason and " · " .. tostring(reason) or "")
+end
+
 function preflight_persistence_schemas()
   state.persistence_read_only = false
   state.persistence_read_only_reason = ""
@@ -6620,13 +6651,16 @@ function preflight_persistence_schemas()
   end
 
   for target_path, schema in pairs(PERSISTENCE_SCHEMAS) do
-    local file = io.open(target_path, "rb")
+    local file, open_error, open_code = io.open(target_path, "rb")
 
     if file then
-      local first_line = file:read("*l") or ""
-      file:close()
+      local first_line, read_error = file:read("*l")
+      local closed, close_error = file:close()
+      if read_error or not closed then
+        problems[#problems + 1] = catalog_read_error(target_path, read_error or close_error)
+      end
 
-      local fields = split_tsv(first_line)
+      local fields = split_tsv(first_line or "")
 
       if is_persistence_schema_fields(fields) then
         local kind = fields[2] or ""
@@ -6663,6 +6697,10 @@ function preflight_persistence_schemas()
         state.persistence_schema_versions[target_path] = 0
         state.persistence_schema_legacy[target_path] = true
       end
+    elseif open_error and open_code ~= 2 then
+      -- A file denied by the OS must not be replaced by a newly initialized
+      -- empty catalog. Missing files (ENOENT) are expected on first launch.
+      problems[#problems + 1] = catalog_read_error(target_path, open_error)
     end
   end
 
@@ -10135,6 +10173,22 @@ do
     for _, session in ipairs(M.queue) do M.cancel(session) finish(session, false, "canceled") end
     M.queue = {}
   end
+  function M.cancel_view_actions()
+    -- A prepared insert or arrange drop belongs to the view that requested it.
+    -- Transfer and analysis have their own job lifetimes.
+    for index = #M.queue, 1, -1 do
+      local session = M.queue[index]
+      if session.catalog_epoch or session.canceled then
+        table.remove(M.queue, index)
+        M.cancel(session)
+        finish(session, false, "canceled")
+      end
+    end
+    if M.active and (M.active.catalog_epoch or M.active.canceled) then
+      M.cancel(M.active)
+      finish(M.active, false, "canceled")
+    end
+  end
   -- A callback runs only after every required copy is closed and verified.
   -- The caller decides whether a delayed action is still relevant.
   function M.prepare(assets, callback, label)
@@ -10151,12 +10205,16 @@ do
     set_status(session.label .. "（可在任务中取消）")
     return session
   end
-  function M.defer(assets, callback, label)
+  function M.defer(assets, callback, label, bind_catalog)
     if M.all_ready(assets) then return false end
     local project = reaper.EnumProjects and reaper.EnumProjects(-1, "")
+    local epoch = bind_catalog and CatalogWindow and CatalogWindow.epoch
     local session, reason = M.prepare(assets, function(ok)
-      if ok and (not project or project == reaper.EnumProjects(-1, "")) then callback() end
+      if ok and (not epoch or CatalogWindow.epoch == epoch) and (not project or project == reaper.EnumProjects(-1, "")) then
+        callback()
+      end
     end, label)
+    if session then session.catalog_epoch = epoch end
     if not session then set_status(reason, true) end
     return true
   end
@@ -13516,6 +13574,119 @@ do
   local function valid(s)
     return s and s.signature==stamp(DATABASE_FILE) and s.journal==stamp(DATABASE_JOURNAL_FILE,true)
   end
+  -- Insertion order in the TSV and native text index is not the user's sort
+  -- order. Restore only a completed first page with the same persisted scope.
+  local first_page_path = DATABASE_FILE .. ".first-page.json"
+  local screen_limit = 160 * 1024
+  local stable_views = {all=true, ucs_category=true, ucs_subcategory=true, ucs_catid=true}
+  local stable_fields = {name=true, path=true, folder=true, library=true, lib=true, root=true, source=true,
+    category=true, cat=true, subcategory=true, subcat=true, catid=true, desc=true, description=true,
+    keywords=true, key=true, ch=true, channels=true}
+  local function screen_context(context)
+    if not context or not stable_views[context.view] or context.active_collection_id
+      or (context.sort_mode ~= "name" and context.sort_mode ~= "duration" and context.sort_mode ~= "library") then return end
+    -- Field searches may depend on a live project, favorites or usage history.
+    for _, term in ipairs(compile_search_terms(context.search or "")) do
+      if term.field and not stable_fields[term.field] then return end
+    end
+    return neural_json_encode({context.view, context.search or "", context.sort_mode, context.sort_desc == true,
+      context.root_filter or "", context.library_filter_id or "", context.status_filter or "",
+      context.ucs_filter_category or "", context.ucs_filter_subcategory or "", context.ucs_filter_catid or "",
+      state.language or ""})
+  end
+  function Q.startup_context()
+    local session = state.startup_session
+    if not session then return end
+    local tab = state.workspace_tabs_loaded and workspace_tab_by_id(state.workspace_tab_active)
+    if tab then return tab.context end
+    if session.phases and session.phases["读取设置"] ~= nil then return state end
+  end
+  function Q.first_page()
+    local s = Q.reader
+    if not valid(s) then return {} end
+    s.visible = {}
+    local context = screen_context(Q.startup_context())
+    if not context then return {} end
+    local f = io.open(first_page_path, "rb")
+    if not f then return {} end
+    local data = f:read(screen_limit + 1)
+    f:close()
+    if not data or #data > screen_limit then return {} end
+    local ok, saved = pcall(neural_json_decode, data)
+    if not ok or type(saved) ~= "table" or saved.version ~= 1 or saved.scope ~= PsyReaSFXScope.id
+      or saved.context ~= context or saved.snapshot ~= s.signature or saved.journal ~= s.journal
+      or type(saved.libraries) ~= "string" or saved.libraries ~= stamp(LIBRARIES_FILE, true)
+      or type(saved.items) ~= "table" or #saved.items == 0 or #saved.items > 32 or type(saved.total) ~= "number"
+      or saved.total < #saved.items then return {} end
+    local shown = {}
+    for _, asset in ipairs(saved.items) do
+      if type(asset) ~= "table" or type(asset.path) ~= "string" or asset.path == ""
+        or #asset.path > 32768 or asset.path:find("[%z\1-\31]") or is_ignored_media_path(asset.path)
+        or type(asset.name) ~= "string" or type(asset.duration) ~= "number" then return {} end
+      shown[path_key(asset.path)] = asset
+    end
+    if not valid(s) then return {} end
+    s.visible = shown
+    return {items = saved.items, total = saved.total}
+  end
+  local last_screen = setmetatable({}, {__mode = "v"})
+  local next_screen_check, last_wave_revision, last_wave_count = 0, 0, 0
+  function Q.remember_page()
+    if not WEBVIEW_MODE or state.startup_session or state.persistence_read_only or results_pending()
+      or state.db_dirty or state.libraries_dirty or state.database_snapshot_session or state.import_session
+      or state.scan then return end
+    local same_page = last_screen[1] == state.results
+    if same_page and (last_wave_revision == state.wave_ready_revision or last_wave_count >= math.min(32, #state.results)) then return end
+    local now = reaper.time_precise()
+    if now < next_screen_check then return end
+    next_screen_check = now + 1
+    local context = screen_context(state)
+    if not context or #state.results == 0 then return end
+    local signature, journal, libraries = stamp(DATABASE_FILE), stamp(DATABASE_JOURNAL_FILE, true), stamp(LIBRARIES_FILE, true)
+    if not signature or not journal or not libraries then return end
+    local items, bytes, wave_count = {}, 0, 0
+    for index = 1, math.min(32, #state.results) do
+      local asset = state.results[index]
+      local item = {index=index, path=asset.path, name=asset.name, duration=asset.duration or 0,
+        channels=asset.channels, sample_rate=asset.sample_rate, size=asset.size,
+        library=asset.library, catid=asset.catid, marked=asset.marked}
+      item.description = utf8_prefix(asset.description or "", 1024)
+      item.keywords = utf8_prefix(asset.keywords or "", 512)
+      -- Reuse peaks already requested by the normal results table. Capturing a
+      -- screen must never enqueue a decode, stat source audio or open a wave file.
+      local wave_keys = asset._wave_keys
+      local key = wave_keys and wave_keys.path == asset.path and wave_keys.size == asset.size and wave_keys[state.mini_wave_points * 4]
+      local cached = key and state.wave_cache[key]
+      local peaks = cached and cached.waveform and cached.waveform.peaks
+      if peaks and #peaks > 0 then
+        local overview, count = {}, math.min(128, #peaks)
+        for i, value in ipairs(peaks) do
+          local bucket = math.floor((i - 1) * count / #peaks) + 1
+          overview[bucket] = math.max(overview[bucket] or 0, math.floor(math.abs(value) * 1000 + 0.5) / 1000)
+        end
+        item.waveform = {peaks=overview}
+      end
+      bytes = bytes + #neural_json_encode(item) + 1
+      if bytes + #context + 2048 > screen_limit then break end
+      items[#items + 1] = item
+      if item.waveform then wave_count = wave_count + 1 end
+    end
+    if #items == 0 then return end
+    if same_page and wave_count <= last_wave_count then
+      last_wave_revision = state.wave_ready_revision
+      return
+    end
+    local data = neural_json_encode({version=1, scope=PsyReaSFXScope.id, snapshot=signature, journal=journal,
+      libraries=libraries, context=context, total=#state.results, items=items})
+    if #data > screen_limit then return end
+    local writer = atomic_file_writer(first_page_path)
+    if writer then
+      writer:write(data)
+      if writer:close() then
+        last_screen[1], last_wave_revision, last_wave_count = state.results, state.wave_ready_revision, wave_count
+      end
+    end
+  end
   function Q.find(query)
     local s=Q.reader
     if not valid(s) then close(s);Q.reader=nil;return {} end
@@ -13523,13 +13694,17 @@ do
     if not s.file then close(s);Q.reader=nil;return {} end
     local terms={}
     for t in query:lower():gmatch("%S+") do terms[#terms+1]=t end
-    local results, shown={},{}
+    local results, shown, bytes={},{},0
     local function take(a)
       if not a or #results>=32 then return end
       local key=path_key(a.path);if shown[key] then return end
       local b=body(a);for _,t in ipairs(terms) do if not b:find(t,1,true) then return end end
-      shown[key]=a
-      results[#results+1]={name=a.name,path=a.path,duration=a.duration}
+      local item={name=a.name,path=a.path,duration=a.duration,channels=a.channels,
+        library=a.library,description=utf8_prefix(a.description,512),keywords=utf8_prefix(a.keywords,256),catid=a.catid}
+      local size = #neural_json_encode(item)
+      if bytes + size > 650000 then return end
+      bytes = bytes + size
+      shown[key], results[#results+1] = a, item
     end
     for _,a in ipairs(s.updated) do take(a);if #results>=32 then break end end
     local function at_line(line)
@@ -13569,6 +13744,7 @@ do
     Q.finish();close(Q.builder);Q.builder=nil
   end
   function Q.step()
+    Q.remember_page()
     if type(reaper.PRS_Quick_Open)~="function" or state.persistence_read_only or state.startup_session then return end
     local now=reaper.time_precise()
     if not Q.builder then
@@ -19877,7 +20053,8 @@ end
 
 end
 do
--- Isolated catalog launchers share program files, never mutable catalog data.
+-- Catalogs share the program and WebView, with a separate Lua environment and
+-- persistence root for each library. Older ImGui actions keep their own windows.
 SoundminerCatalog = {}
 
 -- Read matching source records before the sequential import reaches them.
@@ -19972,19 +20149,27 @@ local function smc_read_manifest(id)
   -- A crash between the two Windows renames can leave the previous manifest
   -- at .bak. The same identity validation applies to both generations.
   if not file and open_code == 2 then file, open_error, open_code = io.open(path .. ".bak", "rb") end
-  if not file then assert(open_code == 2, open_error); return nil end
-  local bytes = file:read(262145) or ""; file:close()
-  assert(#bytes <= 262144, "独立素材库清单过大")
-  local decoded = neural_json_decode(bytes)
-  assert(type(decoded) == "table" and decoded.schema == "PsyReaSFX-Soundminer-Catalog-v1"
-    and decoded.id == id and type(decoded.name) == "string" and #decoded.name > 0 and #decoded.name <= 256
-    and not decoded.name:find("[%z\1-\31]"), "独立素材库清单无效")
+  if not file then
+    if open_code == 2 then return nil end
+    error(catalog_read_error(path, open_error), 0)
+  end
+  local bytes, read_error = file:read(262145)
+  local closed, close_error = file:close()
+  if not bytes or not closed then error(catalog_read_error(path, read_error or close_error), 0) end
+  local ok, decoded
+  if #bytes <= 262144 then ok, decoded = pcall(neural_json_decode, bytes) end
+  if not ok or type(decoded) ~= "table" or decoded.schema ~= "PsyReaSFX-Soundminer-Catalog-v1"
+    or decoded.id ~= id or type(decoded.name) ~= "string" or #decoded.name == 0 or #decoded.name > 256
+    or decoded.name:find("[%z\1-\31]") then
+    error(catalog_read_error(path, translate_ui_text("独立素材库清单无效")), 0)
+  end
   decoded.params = smc_parameters(decoded.params)
   local identity = smc_identity(decoded.params)
   assert(decoded.identity == identity and id == smc_id(identity), "独立素材库身份不匹配")
   assert(type(decoded.consumed) == "boolean", "独立素材库导入标记无效")
   return decoded
 end
+SoundminerCatalog.read_manifest = smc_read_manifest
 
 local function smc_write(path, bytes)
   local writer, reason = atomic_file_writer(path)
@@ -20078,6 +20263,7 @@ end
 
 function SoundminerCatalog.activate(id)
   assert(id == "prs" or smc_valid_id(id), "无效的独立素材库标识")
+  if CatalogWindow then return CatalogWindow.activate(id) end
   if smc_focus(id) then return { opened = true, reused = true, id = id } end
   if id == "prs" then smc_launch(SCRIPT_FILE)
   else
@@ -20105,12 +20291,180 @@ function SoundminerCatalog.open(params)
       name = smc_name(inspected.name), params = normalized, importState = "pending", consumed = false }
     assert(manifest.name ~= "" and not manifest.name:find("[%z\1-\31]"), "Soundminer 数据库名称无效")
     HostApi.RecursiveCreateDirectory(smc_root(id), 0)
-    smc_wrapper(manifest)
+    local path = smc_wrapper(manifest)
     smc_save_manifest(manifest)
+    if CatalogWindow and type(HostApi.AddRemoveReaScript) == "function" then
+      HostApi.AddRemoveReaScript(true, 0, path, true)
+    end
   end
-  local opened = SoundminerCatalog.activate(id)
+  local opened = CatalogWindow and CatalogWindow.activate(id, manifest) or SoundminerCatalog.activate(id)
   opened.started, opened.isolated, opened.name = true, true, manifest.name
   return opened
+end
+
+function start_catalog_window()
+  local shell = { active_id = "prs", epoch = 1, sessions = {}, order = {"prs"},
+    window = WebUI.window, key = WebUI.key, runtime_policy = WebUI.runtime_policy, outbox = WebUI.outbox }
+  shell.sessions.prs = { id = "prs", kind = "prs", name = "PRS", env = _ENV }
+  local section, layout_key = "PsyReaSFX.Web", shell.key .. "|tabs"
+
+  function shell.tabs()
+    local tabs = {}
+    for _, id in ipairs(shell.order) do
+      local tab = shell.sessions[id]
+      tabs[#tabs + 1] = { id = id, kind = tab.kind, name = tab.name }
+    end
+    return tabs
+  end
+
+  local function save_layout()
+    reaper.SetExtState(section, layout_key, neural_json_encode({ active = shell.active_id, tabs = shell.tabs() }), true)
+  end
+
+  local function attach(manifest)
+    local env = { CatalogWindow = shell, PRS_SOUNDMINER_CONTEXT = manifest }
+    -- Never fall through to the PRS environment: mutable module globals such as
+    -- Jobs, AppState, SoundminerMedia and the JSON decoder must bind per catalog.
+    for _, name in ipairs({ "_VERSION", "assert", "collectgarbage", "coroutine", "debug", "dofile",
+      "error", "getmetatable", "gfx", "io", "ipairs", "load", "loadfile", "math", "next", "os",
+      "package", "pairs", "pcall", "print", "rawequal", "rawget", "rawlen", "rawset", "reaper",
+      "require", "select", "setmetatable", "string", "table", "tonumber", "tostring", "type",
+      "utf8", "warn", "xpcall" }) do env[name] = _ENV[name] end
+    env._G = env
+    local run, reason = loadfile(SCRIPT_FILE, "t", env)
+    assert(run, reason)
+    run()
+    return env
+  end
+
+  local function switch(id)
+    local previous, next_env = shell.sessions[shell.active_id].env, shell.sessions[id].env
+    if id ~= shell.active_id then
+      previous.WebUI.suspend()
+      next_env.WebUI.taskbar_hwnd = previous.WebUI.taskbar_hwnd
+      shell.active_id, shell.epoch = id, shell.epoch + 1
+    end
+    next_env.WebUI.last_snapshot, next_env.WebUI.next_publish, next_env.WebUI.next_taskbar = nil, 0, nil
+  end
+
+  function shell.activate(id, manifest)
+    local tab = shell.sessions[id]
+    local reused = tab and tab.env ~= nil or false
+    if not reused then
+      if not manifest then
+        local active = shell.sessions[shell.active_id].env
+        manifest = active.SoundminerCatalog.read_manifest(id)
+        if not manifest then error(active.translate_ui_text("独立素材库不存在"), 0) end
+      end
+      local env = attach(manifest)
+      if not tab then
+        tab = { id = id, kind = "soundminer" }
+        shell.sessions[id], shell.order[#shell.order + 1] = tab, id
+      end
+      tab.name, tab.env = manifest.name, env
+    elseif manifest then
+      local env, options = tab.env, tab.env.PsyReaSFXScope.params
+      if options.cachePath ~= manifest.params.cachePath or options.waveforms ~= manifest.params.waveforms then
+        env.SoundminerImport.close_wave_sources()
+        env.PsyReaSFXScope.params, env.SoundminerImport.wave_params = manifest.params, manifest.params
+      end
+    end
+    local changed = shell.active_id ~= id
+    switch(id)
+    if changed then save_layout() end
+    return { opened = true, reused = reused, id = id, catalogEpoch = shell.epoch }
+  end
+
+  function shell.close(id)
+    assert(smc_valid_id(id), "无效的独立素材库标识")
+    local tab = shell.sessions[id]
+    if not tab then return { closed = true, id = id } end
+    if tab.env then tab.env.catalog_prepare_close() end
+    if shell.active_id == id then switch("prs") end
+    if tab.env then tab.env.cleanup() end
+    shell.sessions[id] = nil
+    for index, item in ipairs(shell.order) do
+      if item == id then table.remove(shell.order, index); break end
+    end
+    shell.sessions[shell.active_id].env.WebUI.next_publish = 0
+    save_layout()
+    return { closed = true, id = id, catalogEpoch = shell.epoch }
+  end
+
+  -- Restore lightweight tab descriptors. Only the active catalog loads its
+  -- manifest/runtime, and other indexes are untouched until their tab is used.
+  function shell.external_request()
+    local id = reaper.GetExtState(section, shell.key .. "|activate")
+    if not id or id == "" then return end
+    reaper.DeleteExtState(section, shell.key .. "|activate", false)
+    return smc_valid_id(id) and id or nil
+  end
+
+  function shell.restore()
+    local encoded = reaper.GetExtState(section, layout_key)
+    local ok, layout
+    if type(encoded) == "string" and #encoded > 0 and #encoded <= 262144 then
+      ok, layout = pcall(neural_json_decode, encoded)
+    end
+    if ok and type(layout) == "table" and type(layout.tabs) == "table" then
+      for _, tab in ipairs(layout.tabs) do
+        if type(tab) == "table" and smc_valid_id(tab.id) and not shell.sessions[tab.id]
+          and type(tab.name) == "string" and #tab.name > 0 and #tab.name <= 256
+          and not tab.name:find("[%z\1-\31]") then
+          shell.sessions[tab.id] = { id = tab.id, kind = "soundminer", name = tab.name }
+          shell.order[#shell.order + 1] = tab.id
+        end
+      end
+    end
+    local id = shell.external_request() or (ok and type(layout) == "table"
+      and shell.sessions[layout.active] and layout.active)
+    if id and id ~= "prs" then
+      local opened, reason = pcall(shell.activate, id)
+      if not opened then set_status(tostring(reason), true) end
+    end
+  end
+
+  function shell.frame()
+    if not reaper.ReaWeb_IsOpen(shell.window) then
+      for _, tab in pairs(shell.sessions) do
+        if tab.env then tab.env.AppState.apply({ open = false, clean_shutdown_requested = true }) end
+      end
+      return false
+    end
+    local requested = shell.external_request()
+    if requested then
+      local ok, reason = pcall(shell.activate, requested)
+      if not ok then shell.sessions[shell.active_id].env.set_status(tostring(reason), true) end
+    end
+    shell.sessions[shell.active_id].env.webview_receive()
+    local active = shell.sessions[shell.active_id].env
+    active.catalog_frame()
+    -- Keep saves and retired audio handles moving without running the full
+    -- import/scan/waveform scheduler for every tab on each REAPER defer.
+    local now = reaper.time_precise()
+    if #shell.order > 1 and now >= (shell.next_background or 0) then
+      shell.next_background = now + 0.04
+      shell.background_index = (shell.background_index or 0) % #shell.order + 1
+      local env = shell.sessions[shell.order[shell.background_index]].env
+      if env and env ~= active then env.catalog_background_frame() end
+    end
+    return active.AppState.get("open")
+  end
+
+  function shell.shutdown()
+    -- A failure closing one library should not strand another library's
+    -- writers or the actual native window. Close the owner last.
+    local first_error
+    for index = #shell.order, 1, -1 do
+      local env = shell.sessions[shell.order[index]].env
+      if env then
+        local ok, reason = pcall(env.cleanup)
+        if not ok and not first_error then first_error = reason end
+      end
+    end
+    if first_error then error(first_error, 0) end
+  end
+  return shell
 end
 
 local function smc_current_manifest()
@@ -20372,6 +20726,11 @@ local function prompt_runtime_install(missing_api)
 end
 
 function webview_open()
+  if CatalogWindow and CatalogWindow.sessions.prs.env ~= _ENV then
+    WebUI.window, WebUI.key = CatalogWindow.window, CatalogWindow.key
+    WebUI.runtime_policy, WebUI.outbox = CatalogWindow.runtime_policy, CatalogWindow.outbox
+    return true
+  end
   local lock_file = io.open(SCRIPT_DIR .. "runtime-lock.json", "rb")
   local lock_text = lock_file and lock_file:read(32769) or ""
   if lock_file then
@@ -20408,7 +20767,6 @@ function webview_open()
   end
   WebUI.key = SCRIPT_FILE:gsub("\\", "/")
   if reaper.GetOS():match("^Win") then WebUI.key = WebUI.key:lower() end
-  if PsyReaSFXScope.kind == "soundminer" then WebUI.key = WebUI.key .. "|catalog:" .. PsyReaSFXScope.id end
   local id = reaper.ReaWeb_Open(SCRIPT_DIR .. "web/index.html", WebUI.key)
   if not id or id == 0 then
     local failure = reaper.ReaWeb_GetLastError and reaper.ReaWeb_GetLastError()
@@ -20427,12 +20785,18 @@ function webview_open()
   return true
 end
 
-function webview_close()
+function WebUI.suspend()
+  stop_preview()
   WebUI.cancel_file_drag()
+  if SoundminerMedia then SoundminerMedia.cancel_view_actions() end
   WebUI.arrange_drag = nil
   AppState.set("external_drag", nil)
   AppState.set("external_drag_started", false)
-  if not WebUI.window then
+end
+
+function webview_close()
+  WebUI.suspend()
+  if not WebUI.window or (CatalogWindow and CatalogWindow.sessions.prs.env ~= _ENV) then
     return
   end
   if reaper.GetExtState("PsyReaSFX.Web", WebUI.key) == tostring(WebUI.window) then
@@ -20528,7 +20892,7 @@ WebUI.handlers["session.activity"] = function(params)
 end
 
 WebUI.handlers["session.ready"] = function()
-  WebUI.outbox = {}
+  for index = #WebUI.outbox, 1, -1 do WebUI.outbox[index] = nil end
   WebUI.last_snapshot = nil
   return {
     protocol = WebUI.protocol,
@@ -20539,12 +20903,15 @@ WebUI.handlers["session.ready"] = function()
     copyright = COPYRIGHT_TEXT,
     runtimePolicy = WebUI.runtime_policy,
     catalogScope = SoundminerCatalog.current(),
+    catalogTabs = CatalogWindow and CatalogWindow.tabs() or nil,
+    catalogEpoch = CatalogWindow and CatalogWindow.epoch or nil,
     sourceProtection = true,
     capabilities = {
       sharedSourceReads = SoundminerReadOnly.available(),
       auditionDecoder = type(reaper.PRS_Audio_Open) == "function",
       swsPreview = type(reaper.CF_CreatePreview) == "function",
       catalog = true,
+      catalogTabs = CatalogWindow ~= nil,
       preview = true,
       metadata = true,
       transfer = true,
@@ -20855,14 +21222,15 @@ WebUI.handlers["startup.search"] = function(params)
   if params.explicit == true then
     if state.startup_session then WebUI.early_search = query
     else WebUI.handlers["catalog.query"]({search=query, view="all"}) end
+    return {items=state.startup_session and QuickCatalog.find(query) or {}}
   end
-  return {items=state.startup_session and QuickCatalog.find(query) or {}}
+  return state.startup_session and QuickCatalog.first_page() or {}
 end
 WebUI.handlers["startup.preview"] = function(params)
   local asset = state.startup_session and QuickCatalog.asset(text(params.path,32768))
     or (not state.startup_session and asset_for(params.path))
   assert(asset, "素材库已更新，请重新搜索")
-  play_preview(asset,0,false)
+  play_preview(asset,number(params.position or 0, 0, 1),false)
   local started = state.preview_path == asset.path and state.preview ~= nil
   if started and state.startup_session then
     WebUI.early_played = WebUI.early_played or {}
@@ -21146,6 +21514,9 @@ WebUI.handlers["soundminer.catalog.list"] = function()
 end
 WebUI.handlers["soundminer.catalog.activate"] = function(params)
   return SoundminerCatalog.activate(text(params.id, 64))
+end
+WebUI.handlers["soundminer.catalog.close"] = function(params)
+  return CatalogWindow.close(text(params.id, 64))
 end
 WebUI.handlers["soundminer.catalog.resume"] = function()
   return SoundminerCatalog.resume()
@@ -22495,6 +22866,10 @@ local function rpc_params_valid(params, request)
 end
 
 function webview_receive()
+  if CatalogWindow and CatalogWindow.active_id ~= PsyReaSFXScope.id then
+    return CatalogWindow.sessions[CatalogWindow.active_id].env.webview_receive()
+  end
+  local epoch = CatalogWindow and CatalogWindow.epoch
   local deadline = reaper.time_precise() + 0.004
   for _ = 1, 4 do
     local raw = reaper.ReaWeb_Receive(WebUI.window)
@@ -22519,9 +22894,15 @@ function webview_receive()
       local ok, result
       if not valid then
         ok, result = false, "无效宿主请求"
+      elseif CatalogWindow and request.method ~= "session.ready"
+        and (request.catalogId ~= CatalogWindow.active_id or request.catalogEpoch ~= epoch) then
+        ok, result = false, translate_ui_text("素材库已切换，请重试")
       elseif state.startup_session and request.method ~= "session.ready" and request.method ~= "settings.get"
         and request.method ~= "startup.search" and request.method ~= "startup.preview" and request.method ~= "preview.stop"
-        and request.method ~= "soundminer.sourceLocation" then
+        and request.method ~= "soundminer.sourceLocation" and request.method ~= "soundminer.catalog.activate"
+        and request.method ~= "soundminer.catalog.list" and request.method ~= "soundminer.catalog.close"
+        and request.method ~= "soundminer.inspect" and request.method ~= "soundminer.import"
+        and request.method ~= "soundminer.discover" and request.method ~= "soundminer.choose" then
         ok, result = false, "素材库正在加载，请稍后重试"
       elseif handler then
         ok, result = pcall(handler, request.params or {})
@@ -22545,6 +22926,7 @@ function webview_receive()
         and request.method ~= "settings.get" and request.method ~= "catalog.folders"
         and request.method ~= "catalog.suggestions" and request.method ~= "session.activity" then WebUI.next_publish = 0 end
     end
+    if CatalogWindow and epoch ~= CatalogWindow.epoch then return end
     if reaper.time_precise() >= deadline then break end
   end
   WebUI.process_arrange_drag()
@@ -22562,9 +22944,7 @@ function WebUI.playback_timing()
   }
 end
 
-function webview_publish()
-  if WebUI.metadata_edit and (WebUI.metadata_edit.revision ~= SelectionIndex.revision
-    or WebUI.metadata_edit.tab ~= state.workspace_tab_active) then WebUI.metadata_edit = nil end
+function WebUI.finish_key_response()
   local pending = WebUI.pending_key_response
   if pending and pending.job.complete then
     local job = pending.job
@@ -22572,6 +22952,13 @@ function webview_publish()
       result = job.ok and true or nil, error = not job.ok and job.reason or nil })
     WebUI.pending_key_response = nil
   end
+end
+
+function webview_publish()
+  if CatalogWindow and CatalogWindow.active_id ~= PsyReaSFXScope.id then return end
+  if WebUI.metadata_edit and (WebUI.metadata_edit.revision ~= SelectionIndex.revision
+    or WebUI.metadata_edit.tab ~= state.workspace_tab_active) then WebUI.metadata_edit = nil end
+  WebUI.finish_key_response()
   if not reaper.ReaWeb_IsReady(WebUI.window) then
     return
   end
@@ -22643,8 +23030,15 @@ function webview_publish()
   for _, id in ipairs(WORKFLOW_STATUS_ORDER) do
     statuses[#statuses + 1] = { id = id, label = WORKFLOW_STATUS[id].label }
   end
+  local startup_context = QuickCatalog and QuickCatalog.startup_context()
+  local browsing = startup_context or state
+  if state.startup_session and WebUI.early_search ~= nil then
+    browsing = {search=WebUI.early_search, view="all", sort_mode=browsing.sort_mode, sort_desc=browsing.sort_desc}
+  end
   local snapshot = {
     catalogScope = SoundminerCatalog.current(),
+    catalogTabs = CatalogWindow and CatalogWindow.tabs() or nil,
+    catalogEpoch = CatalogWindow and CatalogWindow.epoch or nil,
     similarityProgress = state.similarity_session and {
       phase = state.similarity_session.neural_progress and state.similarity_session.neural_progress.phase or state.similarity_session.phase,
       completed = state.similarity_session.neural_progress and state.similarity_session.neural_progress.completed
@@ -22661,7 +23055,7 @@ function webview_publish()
     }) or nil,
     workflowStatuses = statuses,
     language = state.language,
-    statusFilter = state.status_filter,
+    statusFilter = browsing.status_filter,
     savedSearches = searches,
     classificationReview = state.ucs_reclassification_review and {
       counts = state.ucs_reclassification_review.counts,
@@ -22677,6 +23071,7 @@ function webview_publish()
       phase = state.startup_session.phase,
       failure = state.startup_session.failure,
       quickSearch = QuickCatalog and QuickCatalog.reader ~= nil or false,
+      browseReady = startup_context ~= nil,
       indexed = QuickCatalog and QuickCatalog.reader and QuickCatalog.reader.id ~= nil or false,
     } or nil,
     status = text(translate_ui_text(state.status)),
@@ -22687,12 +23082,12 @@ function webview_publish()
     roots = roots,
     tabs = tabs,
     activeTab = state.workspace_tab_active,
-    sortMode = state.sort_mode,
-    sortDescending = state.sort_desc,
-    search = state.search,
-    view = state.view,
-    libraryId = state.library_filter_id,
-    collectionId = state.active_collection_id,
+    sortMode = browsing.sort_mode,
+    sortDescending = browsing.sort_desc,
+    search = browsing.search,
+    view = browsing.view,
+    libraryId = browsing.library_filter_id,
+    collectionId = browsing.active_collection_id,
     selected = selected,
     selectedCount = selected_count(),
     arrangeDragging = WebUI.arrange_drag ~= nil,
@@ -22703,9 +23098,9 @@ function webview_publish()
     regionStart = state.region_start,
     regionEnd = state.region_end,
     autoPreview = state.auto_preview,
-    root = state.root_filter,
-    category = state.ucs_filter_category,
-    catid = state.ucs_filter_catid,
+    root = browsing.root_filter,
+    category = browsing.ucs_filter_category,
+    catid = browsing.ucs_filter_catid,
     selectionRevision = SelectionIndex.revision,
     aiConnectionStatus = state.ai_preset_status,
     multichannelWaveform = state.multichannel_waveform,
@@ -22803,18 +23198,31 @@ function startup_checkpoint(phase)
   end
 end
 
+local function protect_unreadable_index(path, reason)
+  local message = catalog_read_error(path, reason)
+  AppState.apply({ persistence_read_only = true, persistence_read_only_reason = message })
+  set_status(message, true)
+end
+
 function load_database()
-  local file = io.open(DATABASE_FILE, "rb")
+  local file, open_error, open_code = io.open(DATABASE_FILE, "rb")
 
   if not file then
+    if open_error and open_code ~= 2 then
+      protect_unreadable_index(DATABASE_FILE, open_error)
+    end
     return
   end
   if state.startup_session then state.startup_session.reader = file end
 
-  local header_line = file:read("*l")
+  local header_line, read_error = file:read("*l")
 
   if not header_line then
     file:close()
+    if state.startup_session then state.startup_session.reader = nil end
+    if read_error then
+      protect_unreadable_index(DATABASE_FILE, read_error)
+    end
     return
   end
 
@@ -22826,6 +23234,7 @@ function load_database()
       persistence_schema_generation(headers)
     if generation == nil then
       file:close()
+      if state.startup_session then state.startup_session.reader = nil end
       state.persistence_read_only = true
       state.persistence_read_only_reason =
         "索引快照代次无效：" .. tostring(generation_error)
@@ -22833,10 +23242,12 @@ function load_database()
       return
     end
     state.database_generation = generation
-    header_line = file:read("*l")
+    header_line, read_error = file:read("*l")
 
     if not header_line then
       file:close()
+      if state.startup_session then state.startup_session.reader = nil end
+      protect_unreadable_index(DATABASE_FILE, read_error)
       return
     end
 
@@ -22844,7 +23255,10 @@ function load_database()
   end
 
   local ignored = 0
-  local journal_probe = io.open(DATABASE_JOURNAL_FILE, "rb")
+  local journal_probe, journal_error, journal_code = io.open(DATABASE_JOURNAL_FILE, "rb")
+  if not journal_probe and journal_error and journal_code ~= 2 then
+    protect_unreadable_index(DATABASE_JOURNAL_FILE, journal_error)
+  end
   local asset_positions = journal_probe and {} or nil
   if journal_probe then journal_probe:close() end
 
@@ -31045,7 +31459,7 @@ function defer_native_media_action(assets, callback, label)
     local ok, reason = pcall(callback)
     AppState.apply(live)
     if not ok then set_status(tostring(reason), true) end
-  end, label)
+  end, label, true)
 end
 
 function insert_asset(asset, new_track, bwf)
@@ -49330,6 +49744,59 @@ function process_background_slice()
   end
 end
 
+local function rollback_closing_root_removal()
+  if not state.root_removal_session then return end
+  local removal = state.root_removal_session
+  for index = #removal.cleanup_records, 1, -1 do
+    restore_root_removal_record(removal.cleanup_records[index])
+  end
+  flush_root_removal_asset_changes(removal, false)
+  AppState.set("root_removal_session", nil)
+  Jobs.finish(removal.job_token, true, "shutdown rollback")
+end
+
+local function save_closing_catalog(strict)
+  if state.skip_persistence_on_cleanup or state.persistence_read_only then return end
+  if not (WEBVIEW_MODE and WebUI.close_saved) and state.asset_binding_refresh
+    and (state.asset_binding_refresh.changed_count or 0) > 0 then
+    mark_database_snapshot_dirty()
+  end
+  for _, item in ipairs({
+    {"config_dirty", save_config}, {"libraries_dirty", save_libraries}, {"db_dirty", save_database},
+    {"collections_dirty", save_collections}, {"searches_dirty", save_saved_searches},
+    {"history_dirty", save_history}, {"session_played_dirty", save_last_played_session},
+    {"regions_dirty", save_regions}, {"loudness_dirty", save_loudness_cache},
+    {"failed_tasks_dirty", save_failed_tasks}, {"project_usage_dirty", save_project_usage},
+  }) do
+    if state[item[1]] then
+      local saved = item[2]()
+      if strict and not saved then
+        error(state.status_error and state.status or translate_ui_text("保存失败；素材仍在当前会话，请检查数据目录和磁盘空间"), 0)
+      end
+    end
+  end
+end
+
+function catalog_prepare_close()
+  if state.startup_session or state.skip_persistence_on_cleanup or state.persistence_read_only then return end
+  -- A key save owns a native process and a pending RPC. Let the operation
+  -- finish through its normal commits so an explicit tab close cannot lose it.
+  assert(not state.ai_key_save_session, translate_ui_text("请等密钥保存完成后再关闭素材库"))
+  WebUI.finish_key_response()
+  rollback_closing_root_removal()
+  if state.transfer_job then finish_transfer_job(state.transfer_job, true) end
+  if state.import_session and state.import_session.soundminer then
+    SoundminerImport.cancel(state.import_session, true)
+  end
+  cancel_config_save()
+  cancel_auxiliary_save("closing catalog")
+  -- Finish an in-flight snapshot with its Soundminer completion callback.
+  -- This also preserves invalidated rows queued while its writer was open.
+  while state.database_snapshot_session do process_database_snapshot() end
+  save_closing_catalog(true)
+  WebUI.close_saved = true
+end
+
 function cleanup()
   if QuickCatalog then QuickCatalog.shutdown() end
   if SoundminerImport then SoundminerImport.close_wave_sources() end
@@ -49374,16 +49841,14 @@ function cleanup()
     AppState.set("similarity_session", nil)
   end
   cancel_auxiliary_save("shutdown")
-  if state.root_removal_session then
-    local removal = state.root_removal_session
-    for index = #removal.cleanup_records, 1, -1 do
-      restore_root_removal_record(removal.cleanup_records[index])
-    end
-    flush_root_removal_asset_changes(removal, false)
-    state.root_removal_session = nil
-    Jobs.finish(removal.job_token, true, "shutdown rollback")
+  rollback_closing_root_removal()
+  if state.database_snapshot_session and state.database_snapshot_session.soundminer_report then
+    -- Completion also commits the import manifest. Preserving that callback
+    -- avoids reimporting a fully saved catalog after the window is closed.
+    while state.database_snapshot_session do process_database_snapshot() end
+  else
+    cancel_database_snapshot("shutdown")
   end
-  cancel_database_snapshot("shutdown")
   stop_preview()
   cleanup_retired_preview_sources(true)
   if state.wave_active
@@ -49475,56 +49940,7 @@ function cleanup()
     return
   end
 
-  if state.asset_binding_refresh
-    and (state.asset_binding_refresh.changed_count or 0) > 0 then
-    -- The deferred pass may have changed objects that have not reached its
-    -- incremental persistence phase yet. Preserve them on an early exit.
-    mark_database_snapshot_dirty()
-  end
-
-  if state.config_dirty then
-    save_config()
-  end
-
-  if state.libraries_dirty then
-    save_libraries()
-  end
-
-  if state.db_dirty then
-    save_database()
-  end
-
-  if state.collections_dirty then
-    save_collections()
-  end
-
-  if state.searches_dirty then
-    save_saved_searches()
-  end
-
-  if state.history_dirty then
-    save_history()
-  end
-
-  if state.session_played_dirty then
-    save_last_played_session()
-  end
-
-  if state.regions_dirty then
-    save_regions()
-  end
-
-  if state.loudness_dirty then
-    save_loudness_cache()
-  end
-
-  if state.failed_tasks_dirty then
-    save_failed_tasks()
-  end
-
-  if state.project_usage_dirty then
-    save_project_usage()
-  end
+  save_closing_catalog(false)
 
   -- Closing the PsyReaSFX window is a clean stop, not an interrupted scan.
   -- Keep checkpoints only when the script actually terminates unexpectedly.
@@ -49535,7 +49951,14 @@ function cleanup()
 end
 
 if WEBVIEW_MODE and not webview_open() then return end
-reaper.atexit(cleanup)
+if WEBVIEW_MODE then
+  if not CatalogWindow then
+    CatalogWindow = start_catalog_window()
+    reaper.atexit(CatalogWindow.shutdown)
+  end
+else
+  reaper.atexit(cleanup)
+end
 
 function initialize_runtime()
 ensure_dirs()
@@ -49668,7 +50091,13 @@ function process_startup()
   session.cpu = (session.cpu or 0) + finished - started
   session.maximum_frame = math.max(session.maximum_frame or 0, finished - started)
   if not ok then
-    session.failure = tostring(failure)
+    if session.reader then
+      pcall(function() session.reader:close() end)
+      session.reader = nil
+      session.failure = catalog_read_error(DATABASE_FILE, failure)
+    else
+      session.failure = tostring(failure)
+    end
     return
   end
   if coroutine.status(session.thread) == "dead" then
@@ -49702,14 +50131,23 @@ function process_startup()
   end
 end
 
-function loop()
-  if WEBVIEW_MODE then
-    if not reaper.ReaWeb_IsOpen(WebUI.window) then
-      AppState.apply({ open = false, clean_shutdown_requested = true })
-    else
-      webview_receive()
-    end
+function catalog_background_frame()
+  cleanup_retired_preview_sources(false)
+  if state.startup_session then return end
+  if state.ai_key_save_session then process_ai_key_save() end
+  WebUI.finish_key_response()
+  if state.config_save_session or state.config_save_retry then
+    process_config_save()
+  elseif state.auxiliary_save_session then
+    process_auxiliary_save()
+  elseif state.database_snapshot_session then
+    process_database_snapshot()
+  else
+    autosave()
   end
+end
+
+function catalog_frame()
   if not state.open then
     return
   end
@@ -49726,7 +50164,6 @@ function loop()
       else
         state.startup_session.visible_once = true
       end
-      reaper.defer(loop)
     end
     return
   end
@@ -49806,11 +50243,20 @@ function loop()
   if WEBVIEW_MODE then webview_publish() else draw_main() end
   frame_stats_record(frame_started, background_done, reaper.time_precise())
 
-  if state.open then
-    reaper.defer(loop)
+end
+
+function loop()
+  if CatalogWindow then
+    if CatalogWindow.frame() then reaper.defer(loop) end
+  else
+    catalog_frame()
+    if state.open then reaper.defer(loop) end
   end
 end
 
-loop()
+if not CatalogWindow or CatalogWindow.sessions.prs.env == _ENV then
+  if CatalogWindow then CatalogWindow.restore() end
+  loop()
+end
 
 end

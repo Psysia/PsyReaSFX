@@ -480,8 +480,12 @@ assert(runtime.root_filter == fixture and runtime.library_filter_id == "scoped-l
 assert(runtime.status_filter == "approved")
 WebUI.handlers["catalog.query"]({ search = "", view = "all" })
 assert(runtime.root_filter == nil and runtime.status_filter == nil)
+local function scoped_request(id, method, params)
+  return neural_json_encode({ protocol = 1, id = id, method = method, params = params,
+    catalogId = CatalogWindow.active_id, catalogEpoch = CatalogWindow.epoch })
+end
 local input = {
-  neural_json_encode({ protocol = 1, id = "invalid-method", method = "unknown" }),
+  scoped_request("invalid-method", "unknown"),
   "{bad",
 }
 reaper.ReaWeb_Receive = function()
@@ -668,11 +672,11 @@ do
 end
 
 runtime.startup_session = { phase = "fixture loading" }
-input = { neural_json_encode({ protocol = 1, id = "loading-settings", method = "settings.get" }) }
+input = { scoped_request("loading-settings", "settings.get") }
 webview_receive()
 local loading_response = neural_json_decode(messages[#messages])
 assert(loading_response.ok and loading_response.result.loading)
-input = { neural_json_encode({ protocol = 1, id = "loading-write", method = "settings.update", params = { values = { language = "en" } } }) }
+input = { scoped_request("loading-write", "settings.update", { values = { language = "en" } }) }
 webview_receive()
 assert(not neural_json_decode(messages[#messages]).ok and runtime.language == "zh")
 runtime.startup_session = nil
@@ -933,7 +937,7 @@ do
   local job = { value = "synthetic-key-must-not-be-serialized" }
   runtime.ai_key_save_session = job
   WebUI.handlers["settings.ai"] = function() return job end
-  local request = neural_json_encode({ id = "key-save-fixture", protocol = 1, method = "settings.ai" })
+  local request = scoped_request("key-save-fixture", "settings.ai")
   reaper.ReaWeb_Receive = function() local value = request; request = ""; return value end
   local before = #messages
   webview_receive()

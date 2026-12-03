@@ -14,9 +14,13 @@ local function data(path)
   local f = assert(io.open(path,"rb")); local source=f:read("a"); f:close(); return source
 end
 local core = data("src/lua/10_ui_core.lua")
-local a = assert(core:find("function unescape_tsv(",1,true))
+local a = assert(core:find("function utf8_prefix(",1,true))
 local b = assert(core:find("\nend",assert(core:find("function split_tsv(",a,true)),true))
 assert(load(core:sub(a,b+3)))()
+local json = data("src/lua/43_neural_similarity.lua")
+local json_start = assert(json:find("function neural_json_escape(", 1, true))
+local json_end = assert(json:find("function neural_windows_quote_argument(", json_start, true))
+assert(load(json:sub(json_start, json_end - 1)))()
 function path_key(path) return path:lower() end
 function basename(path) return path:match("[^/]+$") end
 function is_ignored_media_path(path) return path:match("%.reapeaks$") end

@@ -88,6 +88,119 @@ do
   local function valid(s)
     return s and s.signature==stamp(DATABASE_FILE) and s.journal==stamp(DATABASE_JOURNAL_FILE,true)
   end
+  -- Insertion order in the TSV and native text index is not the user's sort
+  -- order. Restore only a completed first page with the same persisted scope.
+  local first_page_path = DATABASE_FILE .. ".first-page.json"
+  local screen_limit = 160 * 1024
+  local stable_views = {all=true, ucs_category=true, ucs_subcategory=true, ucs_catid=true}
+  local stable_fields = {name=true, path=true, folder=true, library=true, lib=true, root=true, source=true,
+    category=true, cat=true, subcategory=true, subcat=true, catid=true, desc=true, description=true,
+    keywords=true, key=true, ch=true, channels=true}
+  local function screen_context(context)
+    if not context or not stable_views[context.view] or context.active_collection_id
+      or (context.sort_mode ~= "name" and context.sort_mode ~= "duration" and context.sort_mode ~= "library") then return end
+    -- Field searches may depend on a live project, favorites or usage history.
+    for _, term in ipairs(compile_search_terms(context.search or "")) do
+      if term.field and not stable_fields[term.field] then return end
+    end
+    return neural_json_encode({context.view, context.search or "", context.sort_mode, context.sort_desc == true,
+      context.root_filter or "", context.library_filter_id or "", context.status_filter or "",
+      context.ucs_filter_category or "", context.ucs_filter_subcategory or "", context.ucs_filter_catid or "",
+      state.language or ""})
+  end
+  function Q.startup_context()
+    local session = state.startup_session
+    if not session then return end
+    local tab = state.workspace_tabs_loaded and workspace_tab_by_id(state.workspace_tab_active)
+    if tab then return tab.context end
+    if session.phases and session.phases["读取设置"] ~= nil then return state end
+  end
+  function Q.first_page()
+    local s = Q.reader
+    if not valid(s) then return {} end
+    s.visible = {}
+    local context = screen_context(Q.startup_context())
+    if not context then return {} end
+    local f = io.open(first_page_path, "rb")
+    if not f then return {} end
+    local data = f:read(screen_limit + 1)
+    f:close()
+    if not data or #data > screen_limit then return {} end
+    local ok, saved = pcall(neural_json_decode, data)
+    if not ok or type(saved) ~= "table" or saved.version ~= 1 or saved.scope ~= PsyReaSFXScope.id
+      or saved.context ~= context or saved.snapshot ~= s.signature or saved.journal ~= s.journal
+      or type(saved.libraries) ~= "string" or saved.libraries ~= stamp(LIBRARIES_FILE, true)
+      or type(saved.items) ~= "table" or #saved.items == 0 or #saved.items > 32 or type(saved.total) ~= "number"
+      or saved.total < #saved.items then return {} end
+    local shown = {}
+    for _, asset in ipairs(saved.items) do
+      if type(asset) ~= "table" or type(asset.path) ~= "string" or asset.path == ""
+        or #asset.path > 32768 or asset.path:find("[%z\1-\31]") or is_ignored_media_path(asset.path)
+        or type(asset.name) ~= "string" or type(asset.duration) ~= "number" then return {} end
+      shown[path_key(asset.path)] = asset
+    end
+    if not valid(s) then return {} end
+    s.visible = shown
+    return {items = saved.items, total = saved.total}
+  end
+  local last_screen = setmetatable({}, {__mode = "v"})
+  local next_screen_check, last_wave_revision, last_wave_count = 0, 0, 0
+  function Q.remember_page()
+    if not WEBVIEW_MODE or state.startup_session or state.persistence_read_only or results_pending()
+      or state.db_dirty or state.libraries_dirty or state.database_snapshot_session or state.import_session
+      or state.scan then return end
+    local same_page = last_screen[1] == state.results
+    if same_page and (last_wave_revision == state.wave_ready_revision or last_wave_count >= math.min(32, #state.results)) then return end
+    local now = reaper.time_precise()
+    if now < next_screen_check then return end
+    next_screen_check = now + 1
+    local context = screen_context(state)
+    if not context or #state.results == 0 then return end
+    local signature, journal, libraries = stamp(DATABASE_FILE), stamp(DATABASE_JOURNAL_FILE, true), stamp(LIBRARIES_FILE, true)
+    if not signature or not journal or not libraries then return end
+    local items, bytes, wave_count = {}, 0, 0
+    for index = 1, math.min(32, #state.results) do
+      local asset = state.results[index]
+      local item = {index=index, path=asset.path, name=asset.name, duration=asset.duration or 0,
+        channels=asset.channels, sample_rate=asset.sample_rate, size=asset.size,
+        library=asset.library, catid=asset.catid, marked=asset.marked}
+      item.description = utf8_prefix(asset.description or "", 1024)
+      item.keywords = utf8_prefix(asset.keywords or "", 512)
+      -- Reuse peaks already requested by the normal results table. Capturing a
+      -- screen must never enqueue a decode, stat source audio or open a wave file.
+      local wave_keys = asset._wave_keys
+      local key = wave_keys and wave_keys.path == asset.path and wave_keys.size == asset.size and wave_keys[state.mini_wave_points * 4]
+      local cached = key and state.wave_cache[key]
+      local peaks = cached and cached.waveform and cached.waveform.peaks
+      if peaks and #peaks > 0 then
+        local overview, count = {}, math.min(128, #peaks)
+        for i, value in ipairs(peaks) do
+          local bucket = math.floor((i - 1) * count / #peaks) + 1
+          overview[bucket] = math.max(overview[bucket] or 0, math.floor(math.abs(value) * 1000 + 0.5) / 1000)
+        end
+        item.waveform = {peaks=overview}
+      end
+      bytes = bytes + #neural_json_encode(item) + 1
+      if bytes + #context + 2048 > screen_limit then break end
+      items[#items + 1] = item
+      if item.waveform then wave_count = wave_count + 1 end
+    end
+    if #items == 0 then return end
+    if same_page and wave_count <= last_wave_count then
+      last_wave_revision = state.wave_ready_revision
+      return
+    end
+    local data = neural_json_encode({version=1, scope=PsyReaSFXScope.id, snapshot=signature, journal=journal,
+      libraries=libraries, context=context, total=#state.results, items=items})
+    if #data > screen_limit then return end
+    local writer = atomic_file_writer(first_page_path)
+    if writer then
+      writer:write(data)
+      if writer:close() then
+        last_screen[1], last_wave_revision, last_wave_count = state.results, state.wave_ready_revision, wave_count
+      end
+    end
+  end
   function Q.find(query)
     local s=Q.reader
     if not valid(s) then close(s);Q.reader=nil;return {} end
@@ -95,13 +208,17 @@ do
     if not s.file then close(s);Q.reader=nil;return {} end
     local terms={}
     for t in query:lower():gmatch("%S+") do terms[#terms+1]=t end
-    local results, shown={},{}
+    local results, shown, bytes={},{},0
     local function take(a)
       if not a or #results>=32 then return end
       local key=path_key(a.path);if shown[key] then return end
       local b=body(a);for _,t in ipairs(terms) do if not b:find(t,1,true) then return end end
-      shown[key]=a
-      results[#results+1]={name=a.name,path=a.path,duration=a.duration}
+      local item={name=a.name,path=a.path,duration=a.duration,channels=a.channels,
+        library=a.library,description=utf8_prefix(a.description,512),keywords=utf8_prefix(a.keywords,256),catid=a.catid}
+      local size = #neural_json_encode(item)
+      if bytes + size > 650000 then return end
+      bytes = bytes + size
+      shown[key], results[#results+1] = a, item
     end
     for _,a in ipairs(s.updated) do take(a);if #results>=32 then break end end
     local function at_line(line)
@@ -141,6 +258,7 @@ do
     Q.finish();close(Q.builder);Q.builder=nil
   end
   function Q.step()
+    Q.remember_page()
     if type(reaper.PRS_Quick_Open)~="function" or state.persistence_read_only or state.startup_session then return end
     local now=reaper.time_precise()
     if not Q.builder then

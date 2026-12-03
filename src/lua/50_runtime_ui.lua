@@ -17,18 +17,31 @@ function startup_checkpoint(phase)
   end
 end
 
+local function protect_unreadable_index(path, reason)
+  local message = catalog_read_error(path, reason)
+  AppState.apply({ persistence_read_only = true, persistence_read_only_reason = message })
+  set_status(message, true)
+end
+
 function load_database()
-  local file = io.open(DATABASE_FILE, "rb")
+  local file, open_error, open_code = io.open(DATABASE_FILE, "rb")
 
   if not file then
+    if open_error and open_code ~= 2 then
+      protect_unreadable_index(DATABASE_FILE, open_error)
+    end
     return
   end
   if state.startup_session then state.startup_session.reader = file end
 
-  local header_line = file:read("*l")
+  local header_line, read_error = file:read("*l")
 
   if not header_line then
     file:close()
+    if state.startup_session then state.startup_session.reader = nil end
+    if read_error then
+      protect_unreadable_index(DATABASE_FILE, read_error)
+    end
     return
   end
 
@@ -40,6 +53,7 @@ function load_database()
       persistence_schema_generation(headers)
     if generation == nil then
       file:close()
+      if state.startup_session then state.startup_session.reader = nil end
       state.persistence_read_only = true
       state.persistence_read_only_reason =
         "索引快照代次无效：" .. tostring(generation_error)
@@ -47,10 +61,12 @@ function load_database()
       return
     end
     state.database_generation = generation
-    header_line = file:read("*l")
+    header_line, read_error = file:read("*l")
 
     if not header_line then
       file:close()
+      if state.startup_session then state.startup_session.reader = nil end
+      protect_unreadable_index(DATABASE_FILE, read_error)
       return
     end
 
@@ -58,7 +74,10 @@ function load_database()
   end
 
   local ignored = 0
-  local journal_probe = io.open(DATABASE_JOURNAL_FILE, "rb")
+  local journal_probe, journal_error, journal_code = io.open(DATABASE_JOURNAL_FILE, "rb")
+  if not journal_probe and journal_error and journal_code ~= 2 then
+    protect_unreadable_index(DATABASE_JOURNAL_FILE, journal_error)
+  end
   local asset_positions = journal_probe and {} or nil
   if journal_probe then journal_probe:close() end
 
@@ -8259,7 +8278,7 @@ function defer_native_media_action(assets, callback, label)
     local ok, reason = pcall(callback)
     AppState.apply(live)
     if not ok then set_status(tostring(reason), true) end
-  end, label)
+  end, label, true)
 end
 
 function insert_asset(asset, new_track, bwf)
@@ -26544,6 +26563,59 @@ function process_background_slice()
   end
 end
 
+local function rollback_closing_root_removal()
+  if not state.root_removal_session then return end
+  local removal = state.root_removal_session
+  for index = #removal.cleanup_records, 1, -1 do
+    restore_root_removal_record(removal.cleanup_records[index])
+  end
+  flush_root_removal_asset_changes(removal, false)
+  AppState.set("root_removal_session", nil)
+  Jobs.finish(removal.job_token, true, "shutdown rollback")
+end
+
+local function save_closing_catalog(strict)
+  if state.skip_persistence_on_cleanup or state.persistence_read_only then return end
+  if not (WEBVIEW_MODE and WebUI.close_saved) and state.asset_binding_refresh
+    and (state.asset_binding_refresh.changed_count or 0) > 0 then
+    mark_database_snapshot_dirty()
+  end
+  for _, item in ipairs({
+    {"config_dirty", save_config}, {"libraries_dirty", save_libraries}, {"db_dirty", save_database},
+    {"collections_dirty", save_collections}, {"searches_dirty", save_saved_searches},
+    {"history_dirty", save_history}, {"session_played_dirty", save_last_played_session},
+    {"regions_dirty", save_regions}, {"loudness_dirty", save_loudness_cache},
+    {"failed_tasks_dirty", save_failed_tasks}, {"project_usage_dirty", save_project_usage},
+  }) do
+    if state[item[1]] then
+      local saved = item[2]()
+      if strict and not saved then
+        error(state.status_error and state.status or translate_ui_text("保存失败；素材仍在当前会话，请检查数据目录和磁盘空间"), 0)
+      end
+    end
+  end
+end
+
+function catalog_prepare_close()
+  if state.startup_session or state.skip_persistence_on_cleanup or state.persistence_read_only then return end
+  -- A key save owns a native process and a pending RPC. Let the operation
+  -- finish through its normal commits so an explicit tab close cannot lose it.
+  assert(not state.ai_key_save_session, translate_ui_text("请等密钥保存完成后再关闭素材库"))
+  WebUI.finish_key_response()
+  rollback_closing_root_removal()
+  if state.transfer_job then finish_transfer_job(state.transfer_job, true) end
+  if state.import_session and state.import_session.soundminer then
+    SoundminerImport.cancel(state.import_session, true)
+  end
+  cancel_config_save()
+  cancel_auxiliary_save("closing catalog")
+  -- Finish an in-flight snapshot with its Soundminer completion callback.
+  -- This also preserves invalidated rows queued while its writer was open.
+  while state.database_snapshot_session do process_database_snapshot() end
+  save_closing_catalog(true)
+  WebUI.close_saved = true
+end
+
 function cleanup()
   if QuickCatalog then QuickCatalog.shutdown() end
   if SoundminerImport then SoundminerImport.close_wave_sources() end
@@ -26588,16 +26660,14 @@ function cleanup()
     AppState.set("similarity_session", nil)
   end
   cancel_auxiliary_save("shutdown")
-  if state.root_removal_session then
-    local removal = state.root_removal_session
-    for index = #removal.cleanup_records, 1, -1 do
-      restore_root_removal_record(removal.cleanup_records[index])
-    end
-    flush_root_removal_asset_changes(removal, false)
-    state.root_removal_session = nil
-    Jobs.finish(removal.job_token, true, "shutdown rollback")
+  rollback_closing_root_removal()
+  if state.database_snapshot_session and state.database_snapshot_session.soundminer_report then
+    -- Completion also commits the import manifest. Preserving that callback
+    -- avoids reimporting a fully saved catalog after the window is closed.
+    while state.database_snapshot_session do process_database_snapshot() end
+  else
+    cancel_database_snapshot("shutdown")
   end
-  cancel_database_snapshot("shutdown")
   stop_preview()
   cleanup_retired_preview_sources(true)
   if state.wave_active
@@ -26689,56 +26759,7 @@ function cleanup()
     return
   end
 
-  if state.asset_binding_refresh
-    and (state.asset_binding_refresh.changed_count or 0) > 0 then
-    -- The deferred pass may have changed objects that have not reached its
-    -- incremental persistence phase yet. Preserve them on an early exit.
-    mark_database_snapshot_dirty()
-  end
-
-  if state.config_dirty then
-    save_config()
-  end
-
-  if state.libraries_dirty then
-    save_libraries()
-  end
-
-  if state.db_dirty then
-    save_database()
-  end
-
-  if state.collections_dirty then
-    save_collections()
-  end
-
-  if state.searches_dirty then
-    save_saved_searches()
-  end
-
-  if state.history_dirty then
-    save_history()
-  end
-
-  if state.session_played_dirty then
-    save_last_played_session()
-  end
-
-  if state.regions_dirty then
-    save_regions()
-  end
-
-  if state.loudness_dirty then
-    save_loudness_cache()
-  end
-
-  if state.failed_tasks_dirty then
-    save_failed_tasks()
-  end
-
-  if state.project_usage_dirty then
-    save_project_usage()
-  end
+  save_closing_catalog(false)
 
   -- Closing the PsyReaSFX window is a clean stop, not an interrupted scan.
   -- Keep checkpoints only when the script actually terminates unexpectedly.
@@ -26749,7 +26770,14 @@ function cleanup()
 end
 
 if WEBVIEW_MODE and not webview_open() then return end
-reaper.atexit(cleanup)
+if WEBVIEW_MODE then
+  if not CatalogWindow then
+    CatalogWindow = start_catalog_window()
+    reaper.atexit(CatalogWindow.shutdown)
+  end
+else
+  reaper.atexit(cleanup)
+end
 
 function initialize_runtime()
 ensure_dirs()
@@ -26882,7 +26910,13 @@ function process_startup()
   session.cpu = (session.cpu or 0) + finished - started
   session.maximum_frame = math.max(session.maximum_frame or 0, finished - started)
   if not ok then
-    session.failure = tostring(failure)
+    if session.reader then
+      pcall(function() session.reader:close() end)
+      session.reader = nil
+      session.failure = catalog_read_error(DATABASE_FILE, failure)
+    else
+      session.failure = tostring(failure)
+    end
     return
   end
   if coroutine.status(session.thread) == "dead" then
@@ -26916,14 +26950,23 @@ function process_startup()
   end
 end
 
-function loop()
-  if WEBVIEW_MODE then
-    if not reaper.ReaWeb_IsOpen(WebUI.window) then
-      AppState.apply({ open = false, clean_shutdown_requested = true })
-    else
-      webview_receive()
-    end
+function catalog_background_frame()
+  cleanup_retired_preview_sources(false)
+  if state.startup_session then return end
+  if state.ai_key_save_session then process_ai_key_save() end
+  WebUI.finish_key_response()
+  if state.config_save_session or state.config_save_retry then
+    process_config_save()
+  elseif state.auxiliary_save_session then
+    process_auxiliary_save()
+  elseif state.database_snapshot_session then
+    process_database_snapshot()
+  else
+    autosave()
   end
+end
+
+function catalog_frame()
   if not state.open then
     return
   end
@@ -26940,7 +26983,6 @@ function loop()
       else
         state.startup_session.visible_once = true
       end
-      reaper.defer(loop)
     end
     return
   end
@@ -27020,9 +27062,18 @@ function loop()
   if WEBVIEW_MODE then webview_publish() else draw_main() end
   frame_stats_record(frame_started, background_done, reaper.time_precise())
 
-  if state.open then
-    reaper.defer(loop)
+end
+
+function loop()
+  if CatalogWindow then
+    if CatalogWindow.frame() then reaper.defer(loop) end
+  else
+    catalog_frame()
+    if state.open then reaper.defer(loop) end
   end
 end
 
-loop()
+if not CatalogWindow or CatalogWindow.sessions.prs.env == _ENV then
+  if CatalogWindow then CatalogWindow.restore() end
+  loop()
+end

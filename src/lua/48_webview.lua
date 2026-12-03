@@ -203,6 +203,11 @@ local function prompt_runtime_install(missing_api)
 end
 
 function webview_open()
+  if CatalogWindow and CatalogWindow.sessions.prs.env ~= _ENV then
+    WebUI.window, WebUI.key = CatalogWindow.window, CatalogWindow.key
+    WebUI.runtime_policy, WebUI.outbox = CatalogWindow.runtime_policy, CatalogWindow.outbox
+    return true
+  end
   local lock_file = io.open(SCRIPT_DIR .. "runtime-lock.json", "rb")
   local lock_text = lock_file and lock_file:read(32769) or ""
   if lock_file then
@@ -239,7 +244,6 @@ function webview_open()
   end
   WebUI.key = SCRIPT_FILE:gsub("\\", "/")
   if reaper.GetOS():match("^Win") then WebUI.key = WebUI.key:lower() end
-  if PsyReaSFXScope.kind == "soundminer" then WebUI.key = WebUI.key .. "|catalog:" .. PsyReaSFXScope.id end
   local id = reaper.ReaWeb_Open(SCRIPT_DIR .. "web/index.html", WebUI.key)
   if not id or id == 0 then
     local failure = reaper.ReaWeb_GetLastError and reaper.ReaWeb_GetLastError()
@@ -258,12 +262,18 @@ function webview_open()
   return true
 end
 
-function webview_close()
+function WebUI.suspend()
+  stop_preview()
   WebUI.cancel_file_drag()
+  if SoundminerMedia then SoundminerMedia.cancel_view_actions() end
   WebUI.arrange_drag = nil
   AppState.set("external_drag", nil)
   AppState.set("external_drag_started", false)
-  if not WebUI.window then
+end
+
+function webview_close()
+  WebUI.suspend()
+  if not WebUI.window or (CatalogWindow and CatalogWindow.sessions.prs.env ~= _ENV) then
     return
   end
   if reaper.GetExtState("PsyReaSFX.Web", WebUI.key) == tostring(WebUI.window) then
@@ -359,7 +369,7 @@ WebUI.handlers["session.activity"] = function(params)
 end
 
 WebUI.handlers["session.ready"] = function()
-  WebUI.outbox = {}
+  for index = #WebUI.outbox, 1, -1 do WebUI.outbox[index] = nil end
   WebUI.last_snapshot = nil
   return {
     protocol = WebUI.protocol,
@@ -370,12 +380,15 @@ WebUI.handlers["session.ready"] = function()
     copyright = COPYRIGHT_TEXT,
     runtimePolicy = WebUI.runtime_policy,
     catalogScope = SoundminerCatalog.current(),
+    catalogTabs = CatalogWindow and CatalogWindow.tabs() or nil,
+    catalogEpoch = CatalogWindow and CatalogWindow.epoch or nil,
     sourceProtection = true,
     capabilities = {
       sharedSourceReads = SoundminerReadOnly.available(),
       auditionDecoder = type(reaper.PRS_Audio_Open) == "function",
       swsPreview = type(reaper.CF_CreatePreview) == "function",
       catalog = true,
+      catalogTabs = CatalogWindow ~= nil,
       preview = true,
       metadata = true,
       transfer = true,
@@ -686,14 +699,15 @@ WebUI.handlers["startup.search"] = function(params)
   if params.explicit == true then
     if state.startup_session then WebUI.early_search = query
     else WebUI.handlers["catalog.query"]({search=query, view="all"}) end
+    return {items=state.startup_session and QuickCatalog.find(query) or {}}
   end
-  return {items=state.startup_session and QuickCatalog.find(query) or {}}
+  return state.startup_session and QuickCatalog.first_page() or {}
 end
 WebUI.handlers["startup.preview"] = function(params)
   local asset = state.startup_session and QuickCatalog.asset(text(params.path,32768))
     or (not state.startup_session and asset_for(params.path))
   assert(asset, "素材库已更新，请重新搜索")
-  play_preview(asset,0,false)
+  play_preview(asset,number(params.position or 0, 0, 1),false)
   local started = state.preview_path == asset.path and state.preview ~= nil
   if started and state.startup_session then
     WebUI.early_played = WebUI.early_played or {}
@@ -977,6 +991,9 @@ WebUI.handlers["soundminer.catalog.list"] = function()
 end
 WebUI.handlers["soundminer.catalog.activate"] = function(params)
   return SoundminerCatalog.activate(text(params.id, 64))
+end
+WebUI.handlers["soundminer.catalog.close"] = function(params)
+  return CatalogWindow.close(text(params.id, 64))
 end
 WebUI.handlers["soundminer.catalog.resume"] = function()
   return SoundminerCatalog.resume()
@@ -2326,6 +2343,10 @@ local function rpc_params_valid(params, request)
 end
 
 function webview_receive()
+  if CatalogWindow and CatalogWindow.active_id ~= PsyReaSFXScope.id then
+    return CatalogWindow.sessions[CatalogWindow.active_id].env.webview_receive()
+  end
+  local epoch = CatalogWindow and CatalogWindow.epoch
   local deadline = reaper.time_precise() + 0.004
   for _ = 1, 4 do
     local raw = reaper.ReaWeb_Receive(WebUI.window)
@@ -2350,9 +2371,15 @@ function webview_receive()
       local ok, result
       if not valid then
         ok, result = false, "无效宿主请求"
+      elseif CatalogWindow and request.method ~= "session.ready"
+        and (request.catalogId ~= CatalogWindow.active_id or request.catalogEpoch ~= epoch) then
+        ok, result = false, translate_ui_text("素材库已切换，请重试")
       elseif state.startup_session and request.method ~= "session.ready" and request.method ~= "settings.get"
         and request.method ~= "startup.search" and request.method ~= "startup.preview" and request.method ~= "preview.stop"
-        and request.method ~= "soundminer.sourceLocation" then
+        and request.method ~= "soundminer.sourceLocation" and request.method ~= "soundminer.catalog.activate"
+        and request.method ~= "soundminer.catalog.list" and request.method ~= "soundminer.catalog.close"
+        and request.method ~= "soundminer.inspect" and request.method ~= "soundminer.import"
+        and request.method ~= "soundminer.discover" and request.method ~= "soundminer.choose" then
         ok, result = false, "素材库正在加载，请稍后重试"
       elseif handler then
         ok, result = pcall(handler, request.params or {})
@@ -2376,6 +2403,7 @@ function webview_receive()
         and request.method ~= "settings.get" and request.method ~= "catalog.folders"
         and request.method ~= "catalog.suggestions" and request.method ~= "session.activity" then WebUI.next_publish = 0 end
     end
+    if CatalogWindow and epoch ~= CatalogWindow.epoch then return end
     if reaper.time_precise() >= deadline then break end
   end
   WebUI.process_arrange_drag()
@@ -2393,9 +2421,7 @@ function WebUI.playback_timing()
   }
 end
 
-function webview_publish()
-  if WebUI.metadata_edit and (WebUI.metadata_edit.revision ~= SelectionIndex.revision
-    or WebUI.metadata_edit.tab ~= state.workspace_tab_active) then WebUI.metadata_edit = nil end
+function WebUI.finish_key_response()
   local pending = WebUI.pending_key_response
   if pending and pending.job.complete then
     local job = pending.job
@@ -2403,6 +2429,13 @@ function webview_publish()
       result = job.ok and true or nil, error = not job.ok and job.reason or nil })
     WebUI.pending_key_response = nil
   end
+end
+
+function webview_publish()
+  if CatalogWindow and CatalogWindow.active_id ~= PsyReaSFXScope.id then return end
+  if WebUI.metadata_edit and (WebUI.metadata_edit.revision ~= SelectionIndex.revision
+    or WebUI.metadata_edit.tab ~= state.workspace_tab_active) then WebUI.metadata_edit = nil end
+  WebUI.finish_key_response()
   if not reaper.ReaWeb_IsReady(WebUI.window) then
     return
   end
@@ -2474,8 +2507,15 @@ function webview_publish()
   for _, id in ipairs(WORKFLOW_STATUS_ORDER) do
     statuses[#statuses + 1] = { id = id, label = WORKFLOW_STATUS[id].label }
   end
+  local startup_context = QuickCatalog and QuickCatalog.startup_context()
+  local browsing = startup_context or state
+  if state.startup_session and WebUI.early_search ~= nil then
+    browsing = {search=WebUI.early_search, view="all", sort_mode=browsing.sort_mode, sort_desc=browsing.sort_desc}
+  end
   local snapshot = {
     catalogScope = SoundminerCatalog.current(),
+    catalogTabs = CatalogWindow and CatalogWindow.tabs() or nil,
+    catalogEpoch = CatalogWindow and CatalogWindow.epoch or nil,
     similarityProgress = state.similarity_session and {
       phase = state.similarity_session.neural_progress and state.similarity_session.neural_progress.phase or state.similarity_session.phase,
       completed = state.similarity_session.neural_progress and state.similarity_session.neural_progress.completed
@@ -2492,7 +2532,7 @@ function webview_publish()
     }) or nil,
     workflowStatuses = statuses,
     language = state.language,
-    statusFilter = state.status_filter,
+    statusFilter = browsing.status_filter,
     savedSearches = searches,
     classificationReview = state.ucs_reclassification_review and {
       counts = state.ucs_reclassification_review.counts,
@@ -2508,6 +2548,7 @@ function webview_publish()
       phase = state.startup_session.phase,
       failure = state.startup_session.failure,
       quickSearch = QuickCatalog and QuickCatalog.reader ~= nil or false,
+      browseReady = startup_context ~= nil,
       indexed = QuickCatalog and QuickCatalog.reader and QuickCatalog.reader.id ~= nil or false,
     } or nil,
     status = text(translate_ui_text(state.status)),
@@ -2518,12 +2559,12 @@ function webview_publish()
     roots = roots,
     tabs = tabs,
     activeTab = state.workspace_tab_active,
-    sortMode = state.sort_mode,
-    sortDescending = state.sort_desc,
-    search = state.search,
-    view = state.view,
-    libraryId = state.library_filter_id,
-    collectionId = state.active_collection_id,
+    sortMode = browsing.sort_mode,
+    sortDescending = browsing.sort_desc,
+    search = browsing.search,
+    view = browsing.view,
+    libraryId = browsing.library_filter_id,
+    collectionId = browsing.active_collection_id,
     selected = selected,
     selectedCount = selected_count(),
     arrangeDragging = WebUI.arrange_drag ~= nil,
@@ -2534,9 +2575,9 @@ function webview_publish()
     regionStart = state.region_start,
     regionEnd = state.region_end,
     autoPreview = state.auto_preview,
-    root = state.root_filter,
-    category = state.ucs_filter_category,
-    catid = state.ucs_filter_catid,
+    root = browsing.root_filter,
+    category = browsing.ucs_filter_category,
+    catid = browsing.ucs_filter_catid,
     selectionRevision = SelectionIndex.revision,
     aiConnectionStatus = state.ai_preset_status,
     multichannelWaveform = state.multichannel_waveform,

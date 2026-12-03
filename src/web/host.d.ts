@@ -65,6 +65,8 @@ export interface HostRequest {
   id: string;
   method: string;
   params: Record<string, unknown>;
+  catalogId?: string;
+  catalogEpoch?: number;
 }
 
 export interface HostResponse {
@@ -87,6 +89,8 @@ export interface Session {
   protocol: 1;
   version?: string;
   catalogScope?: CatalogScope;
+  catalogTabs?: Pick<CatalogScope, "id" | "kind" | "name">[];
+  catalogEpoch?: number;
   sourceProtection?: boolean;
   author?: string;
   copyright?: string;
@@ -105,6 +109,7 @@ export interface Session {
 }
 
 export class HostConnection extends EventTarget {
+  catalog: Readonly<{ id: string; epoch: number }> | null;
   state: Record<string, unknown> | null;
   session: Session | null;
   runtime?: { version: string; status: string; notice: string };
@@ -117,6 +122,9 @@ export class HostConnection extends EventTarget {
   dragFiles(paths: string[]): Promise<boolean>;
   reveal(path: string): Promise<boolean>;
   artworkUrl(path: string): Promise<string | null>;
+  sourceLocation?(path: string, allowOriginal?: boolean): Promise<string>;
+  keyboardState?(): Promise<Record<string, unknown>>;
+  bindCatalog(): Pick<HostConnection, "request" | "runtime" | "session" | "dragFiles" | "reveal" | "artworkUrl" | "sourceLocation" | "keyboardState">;
   subscribeDrops?(
     callback: (payload: {
       files: string[];

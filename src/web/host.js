@@ -6,6 +6,10 @@ const dialogMethods = new Set([
   "path.choose", "library.add", "library.drop", "management.action",
   "transfer.directory", "records.action", "asset.action", "drag.prepareFile",
 ]);
+function expiredCatalog() {
+  return new DOMException("Catalog view expired", "AbortError");
+}
+
 export class HostConnection extends EventTarget {
   constructor(send) {
     super();
@@ -18,7 +22,49 @@ export class HostConnection extends EventTarget {
     this.sequence = 0;
     this.state = null;
     this.session = null;
+    this.catalog = null;
     this.closed = false;
+  }
+
+  acceptCatalog(data) {
+    const id = data?.catalogScope?.id;
+    const epoch = data?.catalogEpoch;
+    if (!id || !Number.isSafeInteger(epoch) || epoch < 0) return !this.catalog;
+    if (this.catalog?.epoch === epoch) return this.catalog.id === id;
+    if (this.catalog && this.catalog.epoch > epoch) return false;
+    this.catalog = Object.freeze({ id, epoch });
+    for (const [key, request] of this.pending) {
+      if (request.method === "session.ready") continue;
+      this.pending.delete(key);
+      clearTimeout(request.timer);
+      request.reject(expiredCatalog());
+    }
+    return true;
+  }
+
+  // A workspace keeps this binding for its entire lifetime, including delayed
+  // commands from modal dialogs, drag preparation and native filesystem reads.
+  bindCatalog() {
+    const binding = this.catalog;
+    const guard = () => {
+      if (this.closed || this.catalog !== binding) throw expiredCatalog();
+    };
+    const invoke = async (method, ...args) => {
+      guard();
+      const result = await this[method](...args);
+      if (method === "artworkUrl" && typeof result === "string" && result.startsWith("blob:")
+          && (this.closed || this.catalog !== binding))
+        URL.revokeObjectURL(result);
+      guard();
+      return result;
+    };
+    const view = {
+      session: this.session, runtime: this.runtime,
+      request: (method, params) => this.request(method, params, binding),
+    };
+    for (const method of ["keyboardState", "dragFiles", "sourceLocation", "reveal", "artworkUrl"])
+      if (this[method]) view[method] = (...args) => invoke(method, ...args);
+    return view;
   }
 
   receive(raw) {
@@ -32,6 +78,11 @@ export class HostConnection extends EventTarget {
     if (!message || typeof message !== "object" || Array.isArray(message) || message.protocol !== 1) return;
     if (message.event === "state") {
       if (!message.data || typeof message.data !== "object" || Array.isArray(message.data)) return;
+      if (!this.acceptCatalog(message.data)) return;
+      if (this.session && this.catalog) {
+        this.session = { ...this.session, catalogScope: message.data.catalogScope,
+          catalogTabs: message.data.catalogTabs, catalogEpoch: this.catalog.epoch };
+      }
       this.state = message.data;
       this.dispatchEvent(new CustomEvent("state", { detail: message.data }));
       return;
@@ -41,12 +92,21 @@ export class HostConnection extends EventTarget {
     if (!request) return;
     clearTimeout(request.timer);
     this.pending.delete(message.id);
-    if (message.ok) request.resolve(message.result);
+    if (message.ok && request.method === "session.ready") {
+      const current = this.state;
+      const accepted = this.acceptCatalog(message.result);
+      if (accepted && current && this.catalog && current.catalogEpoch !== this.catalog.epoch)
+        this.state = null;
+      request.resolve(!accepted && current && this.catalog
+        ? { ...message.result, catalogScope: current.catalogScope, catalogTabs: current.catalogTabs, catalogEpoch: this.catalog.epoch }
+        : message.result);
+    } else if (message.ok) request.resolve(message.result);
     else request.reject(new Error(message.error || "宿主操作失败"));
   }
 
-  request(method, params = {}) {
+  request(method, params = {}, binding = this.catalog) {
     if (this.closed) return Promise.reject(new Error("宿主连接已关闭"));
+    if (binding !== this.catalog) return Promise.reject(expiredCatalog());
     // Reserve four slots for stopping audio and cancelling work when reads stall.
     if (this.pending.size >= (urgentMethods.has(method) ? 32 : 28))
       return Promise.reject(new Error("操作正在排队，请稍后重试"));
@@ -56,7 +116,12 @@ export class HostConnection extends EventTarget {
       if (typeof method !== "string" || !params || typeof params !== "object" || Array.isArray(params))
         throw new Error("无效宿主请求");
       // Capture the caller's values now; later input events may mutate its draft.
-      const encoded = JSON.stringify({ protocol: 1, id, method, params });
+      const envelope = { protocol: 1, id, method, params };
+      if (binding && method !== "session.ready") {
+        envelope.catalogId = binding.id;
+        envelope.catalogEpoch = binding.epoch;
+      }
+      const encoded = JSON.stringify(envelope);
       if (new TextEncoder().encode(encoded).length > 900000)
         throw new Error("请求过大，请缩小操作范围");
       // Native ReaWebAPI rejects undefined properties, including optional fields.
@@ -74,7 +139,7 @@ export class HostConnection extends EventTarget {
           ? 300000
           : 25000,
       );
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, timer });
       Promise.resolve()
         .then(() => {
           if (this.closed || !this.pending.has(id)) return;
@@ -212,24 +277,28 @@ export async function connectHost() {
     connection.reveal = async (path) => {
       if (!window.reaper.system?.revealInFileManager)
         return Promise.reject(new Error("当前扩展不支持打开文件位置"));
-      return window.reaper.system.revealInFileManager(await connection.sourceLocation(path));
+      const binding = connection.catalog;
+      const resolved = await connection.sourceLocation(path);
+      if (binding !== connection.catalog || connection.closed) throw expiredCatalog();
+      return window.reaper.system.revealInFileManager(resolved);
     };
     connection.artworkUrl = async (path) => {
       if (!window.reaper.fs?.stat || !window.reaper.fs?.readFile) return null;
       // Native fs readers may retain restrictive handles. Only give them a
       // closed PRS copy; the original is read by the shared source adapter.
       let prepared;
+      const binding = connection.catalog;
       const deadline = Date.now() + 25000;
       do {
-        if (connection.closed) return null;
-        prepared = await connection.request("artwork.prepare", { path });
+        if (connection.closed || binding !== connection.catalog) return null;
+        prepared = await connection.request("artwork.prepare", { path }, binding);
         if (!prepared?.pending) break;
         await new Promise((resolve) => setTimeout(resolve, 100));
       } while (Date.now() < deadline);
-      if (connection.closed || !prepared?.path) return null;
+      if (connection.closed || binding !== connection.catalog || !prepared?.path) return null;
       const privatePath = prepared.path;
       const info = await window.reaper.fs.stat(privatePath);
-      if (!info.exists || !info.size || info.size > 2 * 1024 * 1024)
+      if (connection.closed || binding !== connection.catalog || !info.exists || !info.size || info.size > 2 * 1024 * 1024)
         return null;
       const bytes = await window.reaper.fs.readFile(privatePath, {
         encoding: "binary",
@@ -243,7 +312,7 @@ export async function connectHost() {
         gif: "image/gif",
         bmp: "image/bmp",
       }[extension];
-      if (!mime) return null;
+      if (!mime || connection.closed || binding !== connection.catalog) return null;
       return URL.createObjectURL(new Blob([bytes], { type: mime }));
     };
   } else if (window.chrome?.webview) {

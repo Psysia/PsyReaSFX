@@ -309,12 +309,10 @@ tracks[#tracks+1] = "added during copy"
 drain()
 assert(placements[2] == #tracks, "append reused an obsolete track count")
 
--- Use the real loop: Transfer owns its exclusive branch while the independent
+-- Use the active catalog frame: Transfer owns its exclusive branch while the independent
 -- copy worker must still advance. This previously stalled the first export.
 load_region("function process_transfer_job()", "function run_transfer(")
-local loop_start = assert(runtime_source:find("function loop()", 1, true))
-local loop_end = assert(runtime_source:find("\nloop()", loop_start, true))
-assert(load(runtime_source:sub(loop_start, loop_end - 1), "@runtime-loop", "t", _ENV))()
+load_region("function catalog_frame()", "function loop()")
 for _,name in ipairs({"bg_mark", "process_asset_library_binding_refresh", "process_neural_similarity_probe",
   "process_ai_semantic_search", "process_import_recovery_audit", "process_library_count_rebuild",
   "process_ucs_count_rebuild", "process_config_save", "process_auxiliary_save", "cleanup_retired_preview_sources",
@@ -337,7 +335,7 @@ local pending_export = asset("transfer-pending.wav", string.rep("W", 700000))
 state.transfer_running, state.transfer_last_outputs = true, {}
 state.transfer_job = {project=project,tasks={{asset=pending_export,variant={}}},next_index=1,
   success_count=0,failures={},records={},total=1}
-for _=1,20 do loop() if not state.transfer_running then break end end
+for _=1,20 do catalog_frame() if not state.transfer_running then break end end
 assert(exports == 1 and not state.transfer_running, "exclusive Transfer starved its private-copy worker")
 state.transfer_running, state.transfer_cancel_requested = true, true
 state.transfer_job = {project=project}

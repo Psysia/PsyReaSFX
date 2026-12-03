@@ -12,6 +12,75 @@ const displayVersion = JSON.parse(
 ).version.replace("-beta", " Beta ");
 const output = path.resolve(__dirname, "../dist/webview/verification");
 
+async function checkCatalogTabs(page, url) {
+  await page.goto(url);
+  await page.waitForSelector(".result-row");
+  const initial = await page.evaluate(() => performance.timeOrigin);
+  const tab = (id) => page.locator(`#catalog-tabs [data-catalog-id="${id}"]`);
+  const first = "sm_0123456789abcdef", second = "sm_fedcba9876543210";
+  async function importCatalog() {
+    await page.locator("#catalog-switch").click();
+    await page.locator(".soundminer-dialog").getByRole("button", { name: "导入 Soundminer 音效库" }).click();
+    await page.locator(".soundminer-dialog").getByRole("button", { name: "一键导入" }).click();
+    await page.locator(".soundminer-dialog").waitFor({ state: "detached" });
+  }
+  assert.equal(await page.locator("#catalog-tabs").isVisible(), false);
+  await page.evaluate(() => { window.testHoldMethod = "waveform.get"; });
+  await page.locator(".result-row").first().click();
+  await page.waitForFunction(() => window.testHeldResponses.length > 0);
+  const path = await page.locator(".result-row").first().getAttribute("data-path");
+  const draft = page.locator('#inspector-body [data-field="description"]');
+  await draft.fill("PRS metadata draft");
+  await page.locator("#search").fill("draft search in PRS");
+  await page.evaluate(() => {
+    window.testOldPlay = document.querySelector("#play");
+    window.testSetState({ tasks: { scan: true }, regionStart: 0.32, regionEnd: 0.77 });
+    document.querySelector("#result-scroll").scrollTop = 899;
+    window.testHoldMethod = "";
+  });
+  const originalRange = await page.locator("#range-label").getAttribute("title");
+  await importCatalog();
+  assert.equal(await tab(first).getAttribute("aria-selected"), "true");
+  assert.equal(await page.locator("#catalog-tabs [role=tab]").count(), 2);
+  assert.equal(await page.locator(".result-row").first().getAttribute("data-path"), path);
+  assert.equal(await page.locator("#search").inputValue(), "");
+  assert.notEqual(await draft.inputValue(), "PRS metadata draft");
+  assert.notEqual(await page.locator("#range-label").getAttribute("title"), originalRange);
+  assert.equal(await page.locator("#task-count").isVisible(), false);
+  await importCatalog();
+  assert.equal(await page.locator("#catalog-tabs [role=tab]").count(), 2, "reopening must select the existing tab");
+  await page.locator("#catalog-switch").click();
+  await page.locator(".soundminer-catalog").filter({ hasText: "Second" }).getByRole("button", { name: "打开" }).click();
+  await tab(second).waitFor();
+  assert.equal(await tab(second).getAttribute("aria-selected"), "true");
+  await page.evaluate(() => window.testSetState({ language: "en" }));
+  await page.getByRole("tablist", { name: "Catalog tabs" }).waitFor();
+  assert.equal(await page.locator(`[data-close-catalog="${first}"]`).getAttribute("aria-label"), "Close catalog tab · Fixture");
+  await tab("prs").click();
+  await page.waitForFunction(() => document.querySelector("#search").value === "draft search in PRS");
+  assert.equal(await draft.inputValue(), "PRS metadata draft");
+  assert.equal(await page.locator("#range-label").getAttribute("title"), originalRange);
+  assert.equal(await page.locator("#result-scroll").evaluate((scroll) => scroll.scrollTop), 899);
+  assert.equal(await page.locator("#task-count").textContent(), "1");
+  await page.evaluate(() => {
+    window.testReleaseResponses();
+    window.testOldPlay.click();
+  });
+  assert.equal(await page.evaluate(() => window.testCalls.filter((call) => call.method === "preview.play").length), 0);
+  await page.locator(`[data-close-catalog="${first}"]`).click();
+  await tab(first).waitFor({ state: "detached" });
+  assert.equal(await tab("prs").getAttribute("aria-selected"), "true");
+  await tab("prs").focus();
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => document.activeElement?.dataset.catalogId === "sm_fedcba9876543210");
+  await page.keyboard.press("Delete");
+  await page.locator("#catalog-tabs").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#catalog-switch").textContent(), "PRS 原有库");
+  assert.equal(await page.evaluate(() => performance.timeOrigin), initial, "switches must keep the original document");
+  assert.equal(page.context().pages().length, 1);
+  assert.equal(await page.evaluate(() => window.testCalls.filter((call) => call.method === "session.ready").length), 1);
+}
+
 async function main() {
   const server = http.createServer((request, response) => {
     const pathname = decodeURIComponent(
@@ -88,9 +157,27 @@ async function main() {
         for (const deliver of responses) deliver();
       };
       let stateOverrides = {};
-      const catalogScope = new URL(location.href).searchParams.has("catalogFixture")
+      const catalogTabFixture = new URL(location.href).searchParams.has("catalogTabs");
+      let catalogScope = new URL(location.href).searchParams.has("catalogFixture")
         ? { id: "sm_0123456789abcdef", kind: "soundminer", name: "Fixture" }
         : { id: "prs", kind: "prs", name: "PRS" };
+      const catalogRegistry = [catalogScope,
+        { id: "sm_0123456789abcdef", kind: "soundminer", name: "Fixture" },
+        { id: "sm_fedcba9876543210", kind: "soundminer", name: "Second" },
+      ];
+      let catalogEpoch = 1, catalogTabs = [catalogScope];
+      const workspaces = new Map();
+      function activateCatalog(id) {
+        if (id === catalogScope.id) return;
+        workspaces.set(catalogScope.id, { selected, stateOverrides, revision });
+        catalogScope = catalogRegistry.find((catalog) => catalog.id === id);
+        if (!catalogTabs.some((tab) => tab.id === id)) catalogTabs.push(catalogScope);
+        catalogEpoch++;
+        ({ selected, stateOverrides, revision } = workspaces.get(id)
+          || { selected: asset(1), stateOverrides: {}, revision: 1 });
+        playingPath = null;
+      }
+      const catalogInfo = () => catalogTabFixture ? { catalogTabs, catalogEpoch } : {};
       window.testSetState = (patch) => {
         if (Number.isInteger(patch.revision)) revision = patch.revision;
         stateOverrides = { ...stateOverrides, ...patch };
@@ -154,7 +241,7 @@ async function main() {
             { label: "LUFS-I", value: "-18.4" },
             { label: "TP", value: "-1.2 dBTP" },
           ],
-          waveform: {
+          waveform: window.testNoListWave ? null : {
             count: 128,
             peaks: peaks.map(
               (peak, position) =>
@@ -168,6 +255,7 @@ async function main() {
       function state() {
         return {
           catalogScope,
+          ...catalogInfo(),
           revision,
           language,
           count,
@@ -227,6 +315,16 @@ async function main() {
           removeEventListener() {},
           postMessage(request) {
             calls.push({ ...request, at: performance.now() });
+            if (catalogTabFixture && request.method !== "session.ready") {
+              if (request.catalogId !== catalogScope.id || request.catalogEpoch !== catalogEpoch)
+                throw new Error(`Wrong catalog request: ${request.method}`);
+              if (request.method === "soundminer.import") activateCatalog("sm_0123456789abcdef");
+              if (request.method === "soundminer.catalog.activate") activateCatalog(request.params.id);
+              if (request.method === "soundminer.catalog.close") {
+                catalogTabs = catalogTabs.filter((tab) => tab.id !== request.params.id);
+                if (catalogScope.id === request.params.id) activateCatalog(catalogTabs.at(-1).id);
+              }
+            }
             if (
               (request.method === "settings.get" && window.testSettingsError) ||
               (request.method === "settings.update" && window.testUpdateError)
@@ -259,6 +357,7 @@ async function main() {
                 { id: "sm_0123456789abcdef", name: "Fixture", kind: "soundminer", path: "C:/Soundminer/Databases/fixture.sqlite" },
               ],
             };
+            if (catalogTabFixture && request.method === "soundminer.catalog.list") result.catalogs = catalogRegistry;
             if (request.method === "artwork.url")
               result =
                 "data:image/svg+xml," +
@@ -337,6 +436,7 @@ async function main() {
             if (request.method === "session.ready")
               result = {
                 catalogScope,
+                ...catalogInfo(),
                 protocol: 1,
                 version: displayVersion,
                 host: window.reaper ? "reaper" : "desktop",
@@ -351,7 +451,9 @@ async function main() {
                 },
               };
             if (request.method === "startup.search") {
-              result = {items: [{name: "启动测试.wav", path: "C:/fixture/startup.wav"}]};
+              result = request.params.explicit
+                ? {items: [{name: "启动测试.wav", path: "C:/fixture/startup.wav", channels: 2, duration: 3}]}
+                : {total: 39, items: [{name: "已排序.wav", path: "C:/fixture/restored.wav", waveform: {peaks}}]};
             }
             if (request.method === "catalog.page") {
               const offset = request.params.offset;
@@ -587,8 +689,17 @@ async function main() {
           }),
         );
     });
+    const catalogTabsUrl = `http://127.0.0.1:${server.address().port}/?catalogTabs`;
+    if (process.argv.includes("--catalog-tabs-only")) {
+      await checkCatalogTabs(page, catalogTabsUrl);
+      assert.deepEqual(errors, []);
+      console.log("Single-window catalog tabs passed in Edge");
+      return;
+    }
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.waitForSelector(".result-row");
+    assert.deepEqual(errors, [], "first workspace render must be error-free");
+    assert.ok(await page.locator("#scope option").count() > 1, await page.locator("#status").textContent());
     async function checkScopeMenu(label) {
       const scope = page.locator("#scope");
       await page.waitForFunction((label) => document.querySelector("#scope option")?.textContent === label, label);
@@ -912,15 +1023,26 @@ async function main() {
     await page.evaluate(() =>
       window.testSetState({ startup: { phase: "读取素材索引", quickSearch: true, indexed: true } }),
     );
-    await page.locator("#startup-state").waitFor();
-    assert.match(
-      await page.locator("#startup-state").textContent(),
-      /搜索当前素材库|Search this catalog/,
-    );
+    assert.equal(await page.locator("#startup-state, #startup-hits, .startup-hit").count(), 0);
+    assert.equal(await page.locator("#visible-rows .result-row").count(), 0, "scope must be known before browsing");
+    assert.equal(await page.locator("#result-count").textContent(), "");
+    await page.locator("#search").focus();
+    await page.evaluate(() => window.testSetState({startup: {phase: "读取素材索引", quickSearch: true, browseReady: true}}));
+    await page.getByText("已排序.wav", {exact: true}).waitFor();
+    assert.equal(await page.locator("#visible-rows [role=gridcell]").count(), await page.locator("#column-head > *").count());
+    assert.equal(await page.locator("#visible-rows .waveform canvas").count(), 1);
+    assert(await page.locator("#search").evaluate((input) => input === document.activeElement));
+    assert.match(await page.locator("#result-count").textContent(), /39/);
     await page.locator("#search").fill("启动");
     await page.waitForFunction(() => window.testCalls.some(c => c.method === "startup.search" && c.params.query === "启动"));
-    await page.locator("#startup-hits button").first().click();
+    const earlyRow = page.locator('#visible-rows [data-path="C:/fixture/startup.wav"]');
+    await earlyRow.locator(".result-cell.name").click();
     await page.waitForFunction(() => window.testCalls.some(c => c.method === "startup.preview" && c.params.path === "C:/fixture/startup.wav"));
+    await earlyRow.focus();
+    await page.evaluate(() => window.testEmitState());
+    assert(await earlyRow.evaluate((row) => row === document.activeElement));
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.testCalls.filter(c => c.method === "startup.preview" && c.params.path === "C:/fixture/startup.wav").length === 2);
     await page.locator("#search").fill("");
     await page.screenshot({ path: path.join(output, "beta10-startup.png") });
     assert(
@@ -2209,9 +2331,13 @@ async function main() {
     );
     await page.evaluate(() => {
       window.testWaveMisses = 2;
+      window.testWaveStatus = {phase: "decode", progress: 0.53};
       window.testWaveStart = performance.now();
     });
     await page.locator(".result-cell.name").nth(2).click();
+    await page.waitForFunction(() => window.testWaveMisses < 2);
+    assert(await page.locator("#wave-status").isHidden(), "keep the existing overview visible during refinement");
+    assert(await page.locator("#wave-retry").isHidden(), "a healthy overview needs no retry");
     await page.waitForFunction(
       () =>
         window.testWaveMisses === 0 &&
@@ -2224,6 +2350,12 @@ async function main() {
       retryLatency < 700,
       `cached waveform polling must not add an 850ms delay: ${retryLatency}`,
     );
+    await page.evaluate(() => {
+      window.testBeforeEmptyWavePage = document.querySelector("#visible-rows > *");
+      window.testNoListWave = true;
+      window.testSetState({revision: 9100});
+    });
+    await page.waitForFunction(() => !window.testBeforeEmptyWavePage.isConnected);
     for (const [language, expected] of [["zh", "正在生成高精度波形… 42%"], ["en", "Generating detailed waveform… 42%"]]) {
       await page.evaluate((language) => {
         window.testWaveMisses = 100;
@@ -2240,7 +2372,10 @@ async function main() {
       await page.locator("#wave-retry").click();
       await page.waitForFunction(() => document.getElementById("wave-status").hidden);
     }
-    await page.evaluate(() => window.testSetState({ language: "zh" }));
+    await page.evaluate(() => {
+      window.testNoListWave = false;
+      window.testSetState({ language: "zh", revision: 9101 });
+    });
     await page.evaluate(() =>
       window.testSetState({ regionStart: 0, regionEnd: 1 }),
     );
@@ -2852,6 +2987,7 @@ async function main() {
       0,
       "incompatible contracts must stop the connection",
     );
+    await checkCatalogTabs(page, catalogTabsUrl);
     assert.deepEqual(errors, [], "UI must not raise JavaScript errors");
     console.log(
       "WebView UI verified: bounded 500k viewport, full-width waveform, menus, startup/settings drafts and retries, AI drafts, Transfer drafts, task cancellation, localization, theme persistence",

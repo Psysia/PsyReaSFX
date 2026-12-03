@@ -46,7 +46,7 @@ state.resume_scan_on_start = false
 start_import_recovery_audit()
 assert(not state.import_recovery_audit, "startup recovery switch must apply to automatic audits")
 
-assert(load(region("function cleanup()", "reaper.atexit(cleanup)")))()
+assert(load(region("function cleanup()", "if WEBVIEW_MODE and not webview_open()")))()
 local closed = 0
 state = { startup_session = { reader = { close = function() closed = closed + 1 end } } }
 Jobs.stop_accepting = function() writes = writes + 1 end

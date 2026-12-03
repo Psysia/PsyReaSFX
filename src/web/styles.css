@@ -785,6 +785,14 @@ body.right-hidden #inspector {
   transform: translateX(-50%);
   font-size: 12px;
 }
+#wave-area.has-overview-error #wave-status {
+  inset: auto 80px 7px 8px;
+  text-align: right;
+}
+#wave-area.has-overview-error #wave-retry {
+  inset: auto 6px 3px auto;
+  transform: none;
+}
 .mini-wave-retry {
   position: absolute;
   inset: 2px 8px 2px auto;
@@ -1378,8 +1386,7 @@ body[data-tone="light"] {
   white-space: nowrap;
   color: var(--accent);
 }
-#no-results,
-#startup-state {
+#no-results {
   position: absolute;
   inset: 85px 8px 8px;
   display: flex;
@@ -1393,7 +1400,6 @@ body[data-tone="light"] {
   background: var(--bg);
   z-index: 2;
 }
-#startup-state strong,
 #no-results strong {
   font-size: 16px;
   color: var(--text);
@@ -2113,31 +2119,6 @@ dialog::backdrop {
   }
 }
 
-#startup-state {
-  inset: 48px 0 0;
-  justify-content: flex-start;
-  align-items: stretch;
-  text-align: left;
-  padding: 10px 12px;
-  gap: 8px;
-  overflow: auto;
-}
-#startup-hits {
-  display: grid;
-  gap: 1px;
-}
-.startup-hit {
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-@media (prefers-reduced-motion: reduce) {
-  .startup-logo {
-    animation: none;
-  }
-}
-
 /* Studio surfaces: the browser and audition area share one luminance scale. */
 .topbar {
   background: linear-gradient(110deg, var(--heading), var(--surface) 72%);
@@ -2277,4 +2258,34 @@ dialog::backdrop {
 .soundminer-catalog { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 6px; }
 .soundminer-catalog .path-label { margin: 4px 0 0; max-height: 50px; }
 #main-menu #catalog-switch { max-width: min(40vw, 300px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent); }
+#catalog-workspace { display: contents; }
+#catalog-tabs {
+  display: flex;
+  align-self: stretch;
+  min-width: 0;
+  max-width: 56%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+#catalog-tabs .catalog-tab {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  border-bottom: 2px solid transparent;
+}
+#catalog-tabs .catalog-tab.active {
+  border-bottom-color: var(--accent);
+  background: var(--raised);
+}
+#main-menu #catalog-tabs [role="tab"] {
+  max-width: min(22vw, 230px);
+  padding: 2px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#main-menu #catalog-tabs .catalog-close {
+  padding: 2px 5px;
+  color: var(--muted);
+}
 @media (max-width: 600px) { .soundminer-field { grid-template-columns: 1fr; gap: 5px; } }

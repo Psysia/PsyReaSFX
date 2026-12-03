@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <div id="catalog-workspace">
     <div id="app">
       <header class="app-header">
         <nav id="main-menu" aria-label="应用菜单">
@@ -18,8 +19,9 @@
           ><button data-menu="view">视图</button>
           <button data-menu="transfer">Transfer</button
           ><button data-menu="help">帮助</button>
-          <span class="workspace-spacer"></span
-          ><button id="catalog-switch" title="选择独立库" aria-label="选择独立库">PRS 原有库</button>
+          <span class="workspace-spacer"></span>
+          <div id="catalog-tabs" role="tablist" aria-label="素材库标签页" hidden></div>
+          <button id="catalog-switch" title="选择独立库" aria-label="选择独立库">PRS 原有库</button>
         </nav>
         <div class="topbar">
           <div class="brand">
@@ -199,7 +201,7 @@
         ></div>
         <section id="results" aria-label="声音列表">
           <div class="results-toolbar">
-            <span id="result-count">正在读取素材库…</span
+            <span id="result-count"></span
             ><span id="scope-label"></span><span class="workspace-spacer"></span
             ><select id="sort" aria-label="排序">
               <option value="name">名称</option>
@@ -238,10 +240,6 @@
             <strong>没有匹配的声音</strong>
             <p>试试其他关键词，或清除筛选条件。</p>
             <button id="clear-query">清除搜索与筛选</button>
-          </div>
-          <div id="startup-state">
-            <span id="startup-phase" role="status">正在连接宿主…</span>
-            <div id="startup-hits"></div>
           </div>
           <button id="ai-more" hidden>加载下一批 AI 结果</button>
         </section>
@@ -501,6 +499,7 @@
       role="listbox"
       aria-label="UCS 搜索提示"
     ></div>
+    </div>
     <script type="module" src="app.js"></script>
   </body>
 </html>

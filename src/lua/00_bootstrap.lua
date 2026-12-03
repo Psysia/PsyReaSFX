@@ -380,6 +380,27 @@ if PRS_SOUNDMINER_CONTEXT ~= nil then
     and context_path(context.params.cachePath, true) and type(context.params.waveforms) == "boolean"
     and ((context.params.oldPrefix == "") == (context.params.newPrefix == ""))
   if not valid then error("Invalid isolated Soundminer catalog context", 0) end
+  if WEBVIEW_MODE and not CatalogWindow then
+    -- An existing Open-Catalog.lua action can run in its own REAPER Lua VM.
+    -- Hand the requested identity to the canonical window before opening data.
+    local key = SCRIPT_FILE:gsub("\\", "/")
+    if reaper.GetOS():match("^Win") then key = key:lower() end
+    local section, request_key = "PsyReaSFX.Web", key .. "|activate"
+    reaper.SetExtState(section, request_key, context.id, false)
+    local window = tonumber(reaper.GetExtState(section, key))
+    if window and reaper.ReaWeb_IsOpen and reaper.ReaWeb_IsOpen(window) then
+      if reaper.ReaWeb_Show then reaper.ReaWeb_Show(window) end
+      if reaper.ReaWeb_Focus then reaper.ReaWeb_Focus(window) end
+    else
+      local action = reaper.AddRemoveReaScript and reaper.AddRemoveReaScript(true, 0, SCRIPT_FILE, true)
+      if not action or action == 0 or not reaper.Main_OnCommand then
+        reaper.DeleteExtState(section, request_key, false)
+        error("无法打开 PRS 主窗口 / Could not open the PRS window", 0)
+      end
+      reaper.Main_OnCommand(action, 0)
+    end
+    return
+  end
   local root = BASE_DATA_DIR .. SEP .. "isolated_soundminer" .. SEP .. context.id
   DATA_DIR = root .. SEP .. "data"
   -- A new isolated catalog must never inherit legacy PRS roots or preferences.
@@ -1322,6 +1343,11 @@ I18N_EN = {
   ["正在读取 Soundminer 音效库…"] = "Reading Soundminer library…",
   ["导入 Soundminer 音效库"] = "Import Soundminer library",
   ["选择 Soundminer 数据库"] = "Choose Soundminer database",
+  ["素材库已切换，请重试"] = "The active catalog has changed. Try again in the current tab.",
+  ["请等密钥保存完成后再关闭素材库"] = "Wait for the API key to finish saving, then close the catalog.",
+  ["无法读取素材库数据，请检查文件和权限后重新打开素材库"] = "Could not read catalog data. Check the file and its permissions, then reopen the catalog.",
+  ["独立素材库清单无效"] = "The catalog manifest is invalid.",
+  ["独立素材库不存在"] = "This catalog is unavailable. Open the catalog selector to choose another.",
   ["拖动时预览，松开后应用；字体、行高、列宽和试听控件联动。"] = "Preview while dragging, apply on release. Font, rows, columns and audition controls scale together.",
   ["拖动时仅预览字号，松开后统一应用布局；支持 ±1 精调，Ctrl+单击滑块可输入整数。"] = "Dragging previews the font only; release to apply the layout. Use ±1 to fine-tune or Ctrl-click the slider to type an integer.",
   ["字体与导航"] = "Font & navigation",

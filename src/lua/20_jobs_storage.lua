@@ -527,6 +527,11 @@ function is_persistence_schema_fields(fields)
     and fields[1] == PERSISTENCE_SCHEMA_MAGIC
 end
 
+function catalog_read_error(path, reason)
+  return translate_ui_text("无法读取素材库数据，请检查文件和权限后重新打开素材库")
+    .. " · " .. path .. (reason and " · " .. tostring(reason) or "")
+end
+
 function preflight_persistence_schemas()
   state.persistence_read_only = false
   state.persistence_read_only_reason = ""
@@ -541,13 +546,16 @@ function preflight_persistence_schemas()
   end
 
   for target_path, schema in pairs(PERSISTENCE_SCHEMAS) do
-    local file = io.open(target_path, "rb")
+    local file, open_error, open_code = io.open(target_path, "rb")
 
     if file then
-      local first_line = file:read("*l") or ""
-      file:close()
+      local first_line, read_error = file:read("*l")
+      local closed, close_error = file:close()
+      if read_error or not closed then
+        problems[#problems + 1] = catalog_read_error(target_path, read_error or close_error)
+      end
 
-      local fields = split_tsv(first_line)
+      local fields = split_tsv(first_line or "")
 
       if is_persistence_schema_fields(fields) then
         local kind = fields[2] or ""
@@ -584,6 +592,10 @@ function preflight_persistence_schemas()
         state.persistence_schema_versions[target_path] = 0
         state.persistence_schema_legacy[target_path] = true
       end
+    elseif open_error and open_code ~= 2 then
+      -- A file denied by the OS must not be replaced by a newly initialized
+      -- empty catalog. Missing files (ENOENT) are expected on first launch.
+      problems[#problems + 1] = catalog_read_error(target_path, open_error)
     end
   end
 

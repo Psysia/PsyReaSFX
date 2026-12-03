@@ -131,6 +131,22 @@ do
     for _, session in ipairs(M.queue) do M.cancel(session) finish(session, false, "canceled") end
     M.queue = {}
   end
+  function M.cancel_view_actions()
+    -- A prepared insert or arrange drop belongs to the view that requested it.
+    -- Transfer and analysis have their own job lifetimes.
+    for index = #M.queue, 1, -1 do
+      local session = M.queue[index]
+      if session.catalog_epoch or session.canceled then
+        table.remove(M.queue, index)
+        M.cancel(session)
+        finish(session, false, "canceled")
+      end
+    end
+    if M.active and (M.active.catalog_epoch or M.active.canceled) then
+      M.cancel(M.active)
+      finish(M.active, false, "canceled")
+    end
+  end
   -- A callback runs only after every required copy is closed and verified.
   -- The caller decides whether a delayed action is still relevant.
   function M.prepare(assets, callback, label)
@@ -147,12 +163,16 @@ do
     set_status(session.label .. "（可在任务中取消）")
     return session
   end
-  function M.defer(assets, callback, label)
+  function M.defer(assets, callback, label, bind_catalog)
     if M.all_ready(assets) then return false end
     local project = reaper.EnumProjects and reaper.EnumProjects(-1, "")
+    local epoch = bind_catalog and CatalogWindow and CatalogWindow.epoch
     local session, reason = M.prepare(assets, function(ok)
-      if ok and (not project or project == reaper.EnumProjects(-1, "")) then callback() end
+      if ok and (not epoch or CatalogWindow.epoch == epoch) and (not project or project == reaper.EnumProjects(-1, "")) then
+        callback()
+      end
     end, label)
+    if session then session.catalog_epoch = epoch end
     if not session then set_status(reason, true) end
     return true
   end
