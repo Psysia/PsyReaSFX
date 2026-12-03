@@ -1,5 +1,5 @@
 -- @description PsyReaSFX 后台运行（请从 PsyReaSFX.lua 启动）
--- @version 0.9.4-beta9
+-- @version 0.9.4-beta10
 -- @author Psysia
 -- @link https://github.com/Psysia/PsyReaSFX
 -- @maintenance
@@ -216,12 +216,12 @@ local SCRIPT_NAME = "PsyReaSFX"
 -- Display name shown in the title bar, About page and splash. The release build
 -- derives it from @version (tools/Build-LuaRelease.ps1) and
 -- tools/Test-ReaPackVersionPolicy.ps1 fails when this literal disagrees.
-local VERSION = "0.9.4 Beta 9"
+local VERSION = "0.9.4 Beta 10"
 -- Official release provenance. This carries no user identifier and never phones home.
 local RELEASE_PROVENANCE = {
   project = "Psysia/PsyReaSFX",
-  release_id = "PsyReaSFX/0.9.4-beta9",
-  source_sha256 = "dc120179f0b10795ca91182566dc4a2f38dd3f0dbf57adbff37cfa8876817f9b",
+  release_id = "PsyReaSFX/0.9.4-beta10",
+  source_sha256 = "96fd2c0457cb48336907271ed9936578f2b9906dfe2af31bbda5d689ab65e884",
   license = "PsyReaSFX Free Use and No Redistribution License 1.1",
   official_url = "https://github.com/Psysia/PsyReaSFX"
 }
@@ -13546,8 +13546,11 @@ do
     if state.persistence_read_only then return end
     local s=snapshot(); if not s then return end
     local js,bytes=stamp(DATABASE_JOURNAL_FILE,true)
-    if not js or (bytes or 0)>1024*1024 then close(s);return end
+    if not js then close(s);return end
     s.journal,s.shadow,s.updated,s.visible=js,{},{},{}
+    -- A previously committed first page can still be verified by identity
+    -- when the journal is too large to decode on the interactive startup path.
+    if (bytes or 0)>1024*1024 then Q.page_reader=s; return end
     if js~="-" then
       local j=io.open(DATABASE_JOURNAL_FILE,"rb")
       local data=j and j:read(1024*1024+1);if j then j:close() end
@@ -13574,8 +13577,8 @@ do
   local function valid(s)
     return s and s.signature==stamp(DATABASE_FILE) and s.journal==stamp(DATABASE_JOURNAL_FILE,true)
   end
-  -- Insertion order in the TSV and native text index is not the user's sort
-  -- order. Restore only a completed first page with the same persisted scope.
+  -- The exact saved page and the provisional batch use the same restored
+  -- context. Only a completed page carries the authoritative total.
   local first_page_path = DATABASE_FILE .. ".first-page.json"
   local screen_limit = 160 * 1024
   local stable_views = {all=true, ucs_category=true, ucs_subcategory=true, ucs_catid=true}
@@ -13601,12 +13604,7 @@ do
     if tab then return tab.context end
     if session.phases and session.phases["读取设置"] ~= nil then return state end
   end
-  function Q.first_page()
-    local s = Q.reader
-    if not valid(s) then return {} end
-    s.visible = {}
-    local context = screen_context(Q.startup_context())
-    if not context then return {} end
+  local function read_saved_page(s, context, libraries)
     local f = io.open(first_page_path, "rb")
     if not f then return {} end
     local data = f:read(screen_limit + 1)
@@ -13615,19 +13613,87 @@ do
     local ok, saved = pcall(neural_json_decode, data)
     if not ok or type(saved) ~= "table" or saved.version ~= 1 or saved.scope ~= PsyReaSFXScope.id
       or saved.context ~= context or saved.snapshot ~= s.signature or saved.journal ~= s.journal
-      or type(saved.libraries) ~= "string" or saved.libraries ~= stamp(LIBRARIES_FILE, true)
+      or type(saved.libraries) ~= "string" or saved.libraries ~= libraries
       or type(saved.items) ~= "table" or #saved.items == 0 or #saved.items > 32 or type(saved.total) ~= "number"
       or saved.total < #saved.items then return {} end
-    local shown = {}
     for _, asset in ipairs(saved.items) do
       if type(asset) ~= "table" or type(asset.path) ~= "string" or asset.path == ""
         or #asset.path > 32768 or asset.path:find("[%z\1-\31]") or is_ignored_media_path(asset.path)
         or type(asset.name) ~= "string" or type(asset.duration) ~= "number" then return {} end
-      shown[path_key(asset.path)] = asset
     end
-    if not valid(s) then return {} end
-    s.visible = shown
     return {items = saved.items, total = saved.total}
+  end
+  local function list_item(asset, index)
+    return {index=index, path=asset.path, name=asset.name, duration=asset.duration or 0,
+      channels=asset.channels, sample_rate=asset.sample_rate, size=asset.size,
+      library=asset.library, catid=asset.catid, marked=asset.marked,
+      description=utf8_prefix(asset.description or "", 1024), keywords=utf8_prefix(asset.keywords or "", 512)}
+  end
+
+  -- Feed the automatic first page from the authoritative loader itself. Never
+  -- expose a base row superseded or deleted by the journal. No second walk of
+  -- the TSV or the audio directories is needed, even on the first launch.
+  function Q.start_browse()
+    local s = Q.reader or Q.page_reader
+    local context = Q.startup_context()
+    local key = screen_context(context)
+    if not key or not valid(s) or state.persistence_read_only then return end
+    local libraries = stamp(LIBRARIES_FILE, true)
+    if not libraries then return end
+    local saved = read_saved_page(s, key, libraries)
+    local browse = {key=key, saved=saved, revision=1, libraries=libraries}
+    s.browse = browse
+    if saved.items or s ~= Q.reader then return end
+    local matches, less = results_filter_predicate(context), result_sort_comparator(context)
+    local items, seen = {}, {}
+    browse.assets, browse.less = items, less
+    return function(asset, path)
+      if not seen[path] and not s.shadow[path] and asset.ready then
+        -- Library roots may have been renamed since the TSV was saved. Resolve
+        -- bindings on a private view of the record, leaving the loader's dirty
+        -- tracking and the original metadata intact.
+        local candidate = setmetatable({}, {__index=asset})
+        refresh_asset_library_binding(candidate)
+        if matches(candidate) then
+          items[#items + 1], seen[path] = candidate, true
+          browse.revision = browse.revision + 1
+        end
+      end
+      return #items >= 32
+    end
+  end
+
+  function Q.first_page()
+    local s = Q.reader or Q.page_reader
+    if state.persistence_read_only or not valid(s) then return {} end
+    s.visible = {}
+    local key = screen_context(Q.startup_context())
+    if not key then return {} end
+    local b = s.browse
+    local libraries = stamp(LIBRARIES_FILE, true)
+    if not libraries then return {} end
+    local page
+    if b and b.key == key then
+      if b.libraries ~= libraries then return {} end
+      page = b.saved
+      if not page.items and b.assets and #b.assets > 0 then
+        table.sort(b.assets, b.less)
+        local items, bytes = {}, 0
+        for index, asset in ipairs(b.assets) do
+          local item = list_item(asset, index)
+          bytes = bytes + #neural_json_encode(item) + 1
+          if bytes > 650000 then break end
+          items[#items + 1] = item
+        end
+        page = {items=items, partial=true}
+      end
+    else
+      page = read_saved_page(s, key, libraries)
+    end
+    if not valid(s) or libraries ~= stamp(LIBRARIES_FILE, true) then return {} end
+    s.visible_libraries = libraries
+    for _, item in ipairs(page.items or {}) do s.visible[path_key(item.path)] = item end
+    return page
   end
   local last_screen = setmetatable({}, {__mode = "v"})
   local next_screen_check, last_wave_revision, last_wave_count = 0, 0, 0
@@ -13647,11 +13713,7 @@ do
     local items, bytes, wave_count = {}, 0, 0
     for index = 1, math.min(32, #state.results) do
       local asset = state.results[index]
-      local item = {index=index, path=asset.path, name=asset.name, duration=asset.duration or 0,
-        channels=asset.channels, sample_rate=asset.sample_rate, size=asset.size,
-        library=asset.library, catid=asset.catid, marked=asset.marked}
-      item.description = utf8_prefix(asset.description or "", 1024)
-      item.keywords = utf8_prefix(asset.keywords or "", 512)
+      local item = list_item(asset, index)
       -- Reuse peaks already requested by the normal results table. Capturing a
       -- screen must never enqueue a decode, stat source audio or open a wave file.
       local wave_keys = asset._wave_keys
@@ -13731,14 +13793,18 @@ do
     end
     s.file:close();s.file=nil
     if not valid(s) then close(s);Q.reader=nil;return {} end
+    s.visible_libraries=nil
     s.visible=shown;return results
   end
   function Q.asset(path)
-    local s=Q.reader
-    return valid(s) and s.visible[path_key(path)] or nil
+    local s=Q.reader or Q.page_reader
+    if state.persistence_read_only or not valid(s) or
+      (s.visible_libraries and s.visible_libraries ~= stamp(LIBRARIES_FILE, true)) then return end
+    return s.visible[path_key(path)]
   end
   function Q.finish()
     close(Q.reader);Q.reader=nil
+    close(Q.page_reader);Q.page_reader=nil
   end
   function Q.shutdown()
     Q.finish();close(Q.builder);Q.builder=nil
@@ -23031,6 +23097,7 @@ function webview_publish()
     statuses[#statuses + 1] = { id = id, label = WORKFLOW_STATUS[id].label }
   end
   local startup_context = QuickCatalog and QuickCatalog.startup_context()
+  local startup_reader = QuickCatalog and (QuickCatalog.reader or QuickCatalog.page_reader)
   local browsing = startup_context or state
   if state.startup_session and WebUI.early_search ~= nil then
     browsing = {search=WebUI.early_search, view="all", sort_mode=browsing.sort_mode, sort_desc=browsing.sort_desc}
@@ -23071,7 +23138,8 @@ function webview_publish()
       phase = state.startup_session.phase,
       failure = state.startup_session.failure,
       quickSearch = QuickCatalog and QuickCatalog.reader ~= nil or false,
-      browseReady = startup_context ~= nil,
+      browseReady = startup_context ~= nil and startup_reader ~= nil,
+      browseRevision = startup_reader and startup_reader.browse and startup_reader.browse.revision or 0,
       indexed = QuickCatalog and QuickCatalog.reader and QuickCatalog.reader.id ~= nil or false,
     } or nil,
     status = text(translate_ui_text(state.status)),
@@ -23268,13 +23336,15 @@ function load_database()
   invalidate_ucs_counts()
   AppState.set("database_ordered_assets", nil)
   local loaded = 0
+  local offer = WEBVIEW_MODE and state.startup_session and QuickCatalog.start_browse()
   for line in file:lines() do
     local asset, raw_path = database_asset_from_line(headers, line)
 
     if asset then
       local key = asset_path_sort_key(asset)
       local existed = state.by_path[key] ~= nil
-      add_loaded_database_asset(asset, key)
+      local current = add_loaded_database_asset(asset, key)
+      if offer and offer(current, key) then offer = nil end
       if asset_positions and not existed then
         asset_positions[key] = #state.assets
       end
@@ -27994,10 +28064,11 @@ end
 
 -- nil when the current query filters nothing, otherwise a closure over the
 -- parsed terms for the results rebuild job.
-function make_search_predicate()
-  if "ai_semantic" == state.view then return nil end
+function make_search_predicate(context)
+  context = context or state
+  if "ai_semantic" == context.view then return nil end
 
-  local terms = compile_search_terms(state.search)
+  local terms = compile_search_terms(context.search or "")
 
   if #terms == 0 then
     return nil
@@ -28016,13 +28087,14 @@ end
 -- that does not depend on the asset (the current view, filter tables, the
 -- active collection, the root prefix) is resolved here instead of for every
 -- one of up to hundreds of thousands of assets.
-function make_asset_view_predicate()
-  local view = state.view
+function make_asset_view_predicate(context)
+  context = context or state
+  local view = context.view
   local ucs_view = ucs_directory_view(view)
   local favorites = state.favorites
-  local ucs_filter_category = state.ucs_filter_category
-  local ucs_filter_subcategory = state.ucs_filter_subcategory
-  local ucs_filter_catid = state.ucs_filter_catid
+  local ucs_filter_category = context.ucs_filter_category
+  local ucs_filter_subcategory = context.ucs_filter_subcategory
+  local ucs_filter_catid = context.ucs_filter_catid
   local similarity_lookup = state.similarity_lookup
   local ai_semantic_lookup = state.ai_semantic_lookup
   local missing_assets = state.missing_assets
@@ -28038,8 +28110,8 @@ function make_asset_view_predicate()
 
   local collection_items
   local collection_missing = false
-  if state.active_collection_id then
-    local collection = state.collection_by_id[state.active_collection_id]
+  if context.active_collection_id then
+    local collection = state.collection_by_id[context.active_collection_id]
     if collection then
       collection_items = collection.items
     else
@@ -28047,14 +28119,14 @@ function make_asset_view_predicate()
     end
   end
 
-  local status_filter = state.status_filter
-  local library_filter_id = state.library_filter_id
+  local status_filter = context.status_filter
+  local library_filter_id = context.library_filter_id
 
   -- path_is_inside(): equal to the root, or below it.
   local root_exact
   local root_prefix
-  if state.root_filter then
-    root_exact = path_key(state.root_filter)
+  if context.root_filter then
+    root_exact = path_key(context.root_filter)
     root_prefix = root_exact:sub(-1) ~= SEP and (root_exact .. SEP) or root_exact
   end
   local root_prefix_length = root_prefix and #root_prefix or 0
@@ -28145,10 +28217,11 @@ local function cached_sort_path(asset)
   return asset_path_sort_key(asset)
 end
 
-local function result_sort_comparator()
-  local direction = state.sort_desc and -1 or 1
-  local view = state.view
-  local sort_mode = state.sort_mode
+function result_sort_comparator(context)
+  context = context or state
+  local direction = context.sort_desc and -1 or 1
+  local view = context.view
+  local sort_mode = context.sort_mode
   local duplicate_lookup = state.duplicate_lookup
   local confirmed_lookup = state.duplicate_confirmed_lookup
   local similarity_lookup = state.similarity_lookup
@@ -28237,9 +28310,9 @@ local function result_sort_comparator()
 end
 
 -- View/filter test followed by the text query, both resolved once per rebuild.
-function results_filter_predicate()
-  local in_view = make_asset_view_predicate()
-  local matches = make_search_predicate()
+function results_filter_predicate(context)
+  local in_view = make_asset_view_predicate(context)
+  local matches = make_search_predicate(context)
 
   if not matches then
     return in_view

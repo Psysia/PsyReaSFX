@@ -1650,7 +1650,7 @@ function applySnapshot(next) {
     $("sort-direction").textContent = sortDescending ? "↓" : "↑";
   }
   $("result-count").textContent = next.startup || (next.pending && !next.count)
-    ? (page?.early && Number.isSafeInteger(page.total) ? `${page.total.toLocaleString()} 个结果` : "")
+    ? earlyCount(page)
     : `${next.count.toLocaleString()} 个结果${next.pending ? " · 更新中" : ""}`;
 
   $("status").textContent = next.startup?.failure || next.status || "就绪";
@@ -1679,16 +1679,21 @@ function applySnapshot(next) {
     $("result-scroll").scrollTop = 0;
     setQuickPage();
   }
-  if (ready && page?.early && previous &&
+  const viewChanged = previous &&
       ["activeTab","view","search","root","libraryId","collectionId","category","catid","statusFilter","sortMode","sortDescending"]
-        .some((field) => next[field] !== previous[field]))
-    setQuickPage();
+        .some((field) => next[field] !== previous[field]);
+  if (page?.early && viewChanged && (ready || quickDraft === null)) setQuickPage();
   const readerStarted = !previous?.startup?.quickSearch || previous.startup.failure;
-  if (next.startup?.quickSearch && !next.startup.failure &&
-      (quickDraft !== null ? readerStarted : next.startup.browseReady && (readerStarted || !previous?.startup?.browseReady)))
-    action(requestQuickSearch)(quickDraft ?? "", quickDraft !== null);
+  if (next.startup && !next.startup.failure) {
+    if (quickDraft !== null && next.startup.quickSearch && readerStarted)
+      action(requestQuickSearch)(quickDraft, true);
+    else if (quickDraft === null && next.startup.browseReady && (viewChanged ||
+        !previous?.startup?.browseReady || next.startup.browseRevision !== previous?.startup?.browseRevision))
+      action(requestQuickSearch)("", false);
+  }
   if (next.startup && (next.startup.failure ||
-      (!next.startup.quickSearch && previous?.startup?.quickSearch))) {
+      (!next.startup.browseReady && previous?.startup?.browseReady) ||
+      (quickDraft !== null && !next.startup.quickSearch && previous?.startup?.quickSearch))) {
     ++quickSequence;
     setQuickPage();
   }
@@ -3996,17 +4001,23 @@ let suggestionSequence = 0;
 let suggestions = [];
 let activeSuggestion = -1;
 const suggestionBox = $("search-suggestions");
+function earlyCount(page) {
+  if (!page?.early) return "";
+  if (Number.isSafeInteger(page.total)) return `${page.total.toLocaleString()} 个结果`;
+  return page.partial && page.items.length ? `已显示 ${page.items.length} 条 · 仍在读取` : "";
+}
 function setQuickPage(result) {
   const items = Array.isArray(result?.items) ? result.items : [];
   const total = Number.isSafeInteger(result?.total) ? result.total : null;
-  const content = JSON.stringify([total, items]);
+  const partial = result?.partial === true;
+  const content = JSON.stringify([total, partial, items]);
   if (page?.early && lastPageContent === content) return;
-  page = {early: true, items, total, offset: 0};
+  page = {early: true, items, total, partial, offset: 0};
   lastPageKey = null;
   lastPageContent = content;
   $("result-space").style.height = `${items.length * prefs.rowHeight}px`;
   $("result-scroll").setAttribute("aria-rowcount", total ?? -1);
-  $("result-count").textContent = total === null ? "" : `${total.toLocaleString()} 个结果`;
+  $("result-count").textContent = earlyCount(page);
   renderRows();
 }
 
@@ -4014,7 +4025,7 @@ async function requestQuickSearch(query, explicit) {
   if (!snapshot?.startup) return;
   if (explicit) quickDraft = query;
   const sequence = ++quickSequence;
-  if (snapshot.startup.failure || (!snapshot.startup.quickSearch && !explicit)) return;
+  if (snapshot.startup.failure || (!snapshot.startup.browseReady && !explicit)) return;
   const result = await command("startup.search", {query, explicit});
   if (!snapshot?.startup || sequence !== quickSequence) return;
   setQuickPage(result);

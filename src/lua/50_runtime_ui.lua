@@ -87,13 +87,15 @@ function load_database()
   invalidate_ucs_counts()
   AppState.set("database_ordered_assets", nil)
   local loaded = 0
+  local offer = WEBVIEW_MODE and state.startup_session and QuickCatalog.start_browse()
   for line in file:lines() do
     local asset, raw_path = database_asset_from_line(headers, line)
 
     if asset then
       local key = asset_path_sort_key(asset)
       local existed = state.by_path[key] ~= nil
-      add_loaded_database_asset(asset, key)
+      local current = add_loaded_database_asset(asset, key)
+      if offer and offer(current, key) then offer = nil end
       if asset_positions and not existed then
         asset_positions[key] = #state.assets
       end
@@ -4813,10 +4815,11 @@ end
 
 -- nil when the current query filters nothing, otherwise a closure over the
 -- parsed terms for the results rebuild job.
-function make_search_predicate()
-  if "ai_semantic" == state.view then return nil end
+function make_search_predicate(context)
+  context = context or state
+  if "ai_semantic" == context.view then return nil end
 
-  local terms = compile_search_terms(state.search)
+  local terms = compile_search_terms(context.search or "")
 
   if #terms == 0 then
     return nil
@@ -4835,13 +4838,14 @@ end
 -- that does not depend on the asset (the current view, filter tables, the
 -- active collection, the root prefix) is resolved here instead of for every
 -- one of up to hundreds of thousands of assets.
-function make_asset_view_predicate()
-  local view = state.view
+function make_asset_view_predicate(context)
+  context = context or state
+  local view = context.view
   local ucs_view = ucs_directory_view(view)
   local favorites = state.favorites
-  local ucs_filter_category = state.ucs_filter_category
-  local ucs_filter_subcategory = state.ucs_filter_subcategory
-  local ucs_filter_catid = state.ucs_filter_catid
+  local ucs_filter_category = context.ucs_filter_category
+  local ucs_filter_subcategory = context.ucs_filter_subcategory
+  local ucs_filter_catid = context.ucs_filter_catid
   local similarity_lookup = state.similarity_lookup
   local ai_semantic_lookup = state.ai_semantic_lookup
   local missing_assets = state.missing_assets
@@ -4857,8 +4861,8 @@ function make_asset_view_predicate()
 
   local collection_items
   local collection_missing = false
-  if state.active_collection_id then
-    local collection = state.collection_by_id[state.active_collection_id]
+  if context.active_collection_id then
+    local collection = state.collection_by_id[context.active_collection_id]
     if collection then
       collection_items = collection.items
     else
@@ -4866,14 +4870,14 @@ function make_asset_view_predicate()
     end
   end
 
-  local status_filter = state.status_filter
-  local library_filter_id = state.library_filter_id
+  local status_filter = context.status_filter
+  local library_filter_id = context.library_filter_id
 
   -- path_is_inside(): equal to the root, or below it.
   local root_exact
   local root_prefix
-  if state.root_filter then
-    root_exact = path_key(state.root_filter)
+  if context.root_filter then
+    root_exact = path_key(context.root_filter)
     root_prefix = root_exact:sub(-1) ~= SEP and (root_exact .. SEP) or root_exact
   end
   local root_prefix_length = root_prefix and #root_prefix or 0
@@ -4964,10 +4968,11 @@ local function cached_sort_path(asset)
   return asset_path_sort_key(asset)
 end
 
-local function result_sort_comparator()
-  local direction = state.sort_desc and -1 or 1
-  local view = state.view
-  local sort_mode = state.sort_mode
+function result_sort_comparator(context)
+  context = context or state
+  local direction = context.sort_desc and -1 or 1
+  local view = context.view
+  local sort_mode = context.sort_mode
   local duplicate_lookup = state.duplicate_lookup
   local confirmed_lookup = state.duplicate_confirmed_lookup
   local similarity_lookup = state.similarity_lookup
@@ -5056,9 +5061,9 @@ local function result_sort_comparator()
 end
 
 -- View/filter test followed by the text query, both resolved once per rebuild.
-function results_filter_predicate()
-  local in_view = make_asset_view_predicate()
-  local matches = make_search_predicate()
+function results_filter_predicate(context)
+  local in_view = make_asset_view_predicate(context)
+  local matches = make_search_predicate(context)
 
   if not matches then
     return in_view

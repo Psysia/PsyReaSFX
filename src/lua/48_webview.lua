@@ -2508,6 +2508,7 @@ function webview_publish()
     statuses[#statuses + 1] = { id = id, label = WORKFLOW_STATUS[id].label }
   end
   local startup_context = QuickCatalog and QuickCatalog.startup_context()
+  local startup_reader = QuickCatalog and (QuickCatalog.reader or QuickCatalog.page_reader)
   local browsing = startup_context or state
   if state.startup_session and WebUI.early_search ~= nil then
     browsing = {search=WebUI.early_search, view="all", sort_mode=browsing.sort_mode, sort_desc=browsing.sort_desc}
@@ -2548,7 +2549,8 @@ function webview_publish()
       phase = state.startup_session.phase,
       failure = state.startup_session.failure,
       quickSearch = QuickCatalog and QuickCatalog.reader ~= nil or false,
-      browseReady = startup_context ~= nil,
+      browseReady = startup_context ~= nil and startup_reader ~= nil,
+      browseRevision = startup_reader and startup_reader.browse and startup_reader.browse.revision or 0,
       indexed = QuickCatalog and QuickCatalog.reader and QuickCatalog.reader.id ~= nil or false,
     } or nil,
     status = text(translate_ui_text(state.status)),

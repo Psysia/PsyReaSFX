@@ -26,6 +26,7 @@ export function createLocalizer() {
           (_, count, pending) =>
             `${count} results${pending ? " · Updating" : ""}`,
         )
+        .replace(/^已显示 (\d+) 条 · 仍在读取$/, "$1 shown · Loading more")
         .replace(/^编辑 (\d+) 个素材$/, "Edit $1 assets")
         .replace(
           /^状态 · (.+)$/,

@@ -60,8 +60,11 @@ do
     if state.persistence_read_only then return end
     local s=snapshot(); if not s then return end
     local js,bytes=stamp(DATABASE_JOURNAL_FILE,true)
-    if not js or (bytes or 0)>1024*1024 then close(s);return end
+    if not js then close(s);return end
     s.journal,s.shadow,s.updated,s.visible=js,{},{},{}
+    -- A previously committed first page can still be verified by identity
+    -- when the journal is too large to decode on the interactive startup path.
+    if (bytes or 0)>1024*1024 then Q.page_reader=s; return end
     if js~="-" then
       local j=io.open(DATABASE_JOURNAL_FILE,"rb")
       local data=j and j:read(1024*1024+1);if j then j:close() end
@@ -88,8 +91,8 @@ do
   local function valid(s)
     return s and s.signature==stamp(DATABASE_FILE) and s.journal==stamp(DATABASE_JOURNAL_FILE,true)
   end
-  -- Insertion order in the TSV and native text index is not the user's sort
-  -- order. Restore only a completed first page with the same persisted scope.
+  -- The exact saved page and the provisional batch use the same restored
+  -- context. Only a completed page carries the authoritative total.
   local first_page_path = DATABASE_FILE .. ".first-page.json"
   local screen_limit = 160 * 1024
   local stable_views = {all=true, ucs_category=true, ucs_subcategory=true, ucs_catid=true}
@@ -115,12 +118,7 @@ do
     if tab then return tab.context end
     if session.phases and session.phases["读取设置"] ~= nil then return state end
   end
-  function Q.first_page()
-    local s = Q.reader
-    if not valid(s) then return {} end
-    s.visible = {}
-    local context = screen_context(Q.startup_context())
-    if not context then return {} end
+  local function read_saved_page(s, context, libraries)
     local f = io.open(first_page_path, "rb")
     if not f then return {} end
     local data = f:read(screen_limit + 1)
@@ -129,19 +127,87 @@ do
     local ok, saved = pcall(neural_json_decode, data)
     if not ok or type(saved) ~= "table" or saved.version ~= 1 or saved.scope ~= PsyReaSFXScope.id
       or saved.context ~= context or saved.snapshot ~= s.signature or saved.journal ~= s.journal
-      or type(saved.libraries) ~= "string" or saved.libraries ~= stamp(LIBRARIES_FILE, true)
+      or type(saved.libraries) ~= "string" or saved.libraries ~= libraries
       or type(saved.items) ~= "table" or #saved.items == 0 or #saved.items > 32 or type(saved.total) ~= "number"
       or saved.total < #saved.items then return {} end
-    local shown = {}
     for _, asset in ipairs(saved.items) do
       if type(asset) ~= "table" or type(asset.path) ~= "string" or asset.path == ""
         or #asset.path > 32768 or asset.path:find("[%z\1-\31]") or is_ignored_media_path(asset.path)
         or type(asset.name) ~= "string" or type(asset.duration) ~= "number" then return {} end
-      shown[path_key(asset.path)] = asset
     end
-    if not valid(s) then return {} end
-    s.visible = shown
     return {items = saved.items, total = saved.total}
+  end
+  local function list_item(asset, index)
+    return {index=index, path=asset.path, name=asset.name, duration=asset.duration or 0,
+      channels=asset.channels, sample_rate=asset.sample_rate, size=asset.size,
+      library=asset.library, catid=asset.catid, marked=asset.marked,
+      description=utf8_prefix(asset.description or "", 1024), keywords=utf8_prefix(asset.keywords or "", 512)}
+  end
+
+  -- Feed the automatic first page from the authoritative loader itself. Never
+  -- expose a base row superseded or deleted by the journal. No second walk of
+  -- the TSV or the audio directories is needed, even on the first launch.
+  function Q.start_browse()
+    local s = Q.reader or Q.page_reader
+    local context = Q.startup_context()
+    local key = screen_context(context)
+    if not key or not valid(s) or state.persistence_read_only then return end
+    local libraries = stamp(LIBRARIES_FILE, true)
+    if not libraries then return end
+    local saved = read_saved_page(s, key, libraries)
+    local browse = {key=key, saved=saved, revision=1, libraries=libraries}
+    s.browse = browse
+    if saved.items or s ~= Q.reader then return end
+    local matches, less = results_filter_predicate(context), result_sort_comparator(context)
+    local items, seen = {}, {}
+    browse.assets, browse.less = items, less
+    return function(asset, path)
+      if not seen[path] and not s.shadow[path] and asset.ready then
+        -- Library roots may have been renamed since the TSV was saved. Resolve
+        -- bindings on a private view of the record, leaving the loader's dirty
+        -- tracking and the original metadata intact.
+        local candidate = setmetatable({}, {__index=asset})
+        refresh_asset_library_binding(candidate)
+        if matches(candidate) then
+          items[#items + 1], seen[path] = candidate, true
+          browse.revision = browse.revision + 1
+        end
+      end
+      return #items >= 32
+    end
+  end
+
+  function Q.first_page()
+    local s = Q.reader or Q.page_reader
+    if state.persistence_read_only or not valid(s) then return {} end
+    s.visible = {}
+    local key = screen_context(Q.startup_context())
+    if not key then return {} end
+    local b = s.browse
+    local libraries = stamp(LIBRARIES_FILE, true)
+    if not libraries then return {} end
+    local page
+    if b and b.key == key then
+      if b.libraries ~= libraries then return {} end
+      page = b.saved
+      if not page.items and b.assets and #b.assets > 0 then
+        table.sort(b.assets, b.less)
+        local items, bytes = {}, 0
+        for index, asset in ipairs(b.assets) do
+          local item = list_item(asset, index)
+          bytes = bytes + #neural_json_encode(item) + 1
+          if bytes > 650000 then break end
+          items[#items + 1] = item
+        end
+        page = {items=items, partial=true}
+      end
+    else
+      page = read_saved_page(s, key, libraries)
+    end
+    if not valid(s) or libraries ~= stamp(LIBRARIES_FILE, true) then return {} end
+    s.visible_libraries = libraries
+    for _, item in ipairs(page.items or {}) do s.visible[path_key(item.path)] = item end
+    return page
   end
   local last_screen = setmetatable({}, {__mode = "v"})
   local next_screen_check, last_wave_revision, last_wave_count = 0, 0, 0
@@ -161,11 +227,7 @@ do
     local items, bytes, wave_count = {}, 0, 0
     for index = 1, math.min(32, #state.results) do
       local asset = state.results[index]
-      local item = {index=index, path=asset.path, name=asset.name, duration=asset.duration or 0,
-        channels=asset.channels, sample_rate=asset.sample_rate, size=asset.size,
-        library=asset.library, catid=asset.catid, marked=asset.marked}
-      item.description = utf8_prefix(asset.description or "", 1024)
-      item.keywords = utf8_prefix(asset.keywords or "", 512)
+      local item = list_item(asset, index)
       -- Reuse peaks already requested by the normal results table. Capturing a
       -- screen must never enqueue a decode, stat source audio or open a wave file.
       local wave_keys = asset._wave_keys
@@ -245,14 +307,18 @@ do
     end
     s.file:close();s.file=nil
     if not valid(s) then close(s);Q.reader=nil;return {} end
+    s.visible_libraries=nil
     s.visible=shown;return results
   end
   function Q.asset(path)
-    local s=Q.reader
-    return valid(s) and s.visible[path_key(path)] or nil
+    local s=Q.reader or Q.page_reader
+    if state.persistence_read_only or not valid(s) or
+      (s.visible_libraries and s.visible_libraries ~= stamp(LIBRARIES_FILE, true)) then return end
+    return s.visible[path_key(path)]
   end
   function Q.finish()
     close(Q.reader);Q.reader=nil
+    close(Q.page_reader);Q.page_reader=nil
   end
   function Q.shutdown()
     Q.finish();close(Q.builder);Q.builder=nil
