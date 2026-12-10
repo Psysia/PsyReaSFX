@@ -158,7 +158,7 @@ AI 语义搜索是另一个功能，不依赖此包。
 | 通道 | 版本 | 说明 |
 |---|---|---|
 | 正式版 | **0.9.3 WebView** | Windows x64 默认更新版本，保留 Beta 18 的可靠性修复，需要 ReaWebAPI。 |
-| WebView 测试版 | **0.9.4-beta11** | 结果列表内显示启动进度，第一批素材就绪后即可点击试听。 |
+| WebView 测试版 | **0.9.4-beta11** | 自建库和 Soundminer 库分块读取各自的索引，列表显示启动进度，首批匹配素材可直接试听。 |
 | 上一 WebView 测试版 | **0.9.4-beta10** | 可在 ReaPack 的 Versions 菜单中回退。 |
 | 旧界面测试版 | **0.9.2-beta4** | 可在 Versions 中选择回退。 |
 | 历史稳定版 | **0.9.1 / 0.9.0 / 0.8.5 / 0.7.23** | 保留于 ReaPack Versions 与 GitHub Releases。 |

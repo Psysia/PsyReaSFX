@@ -221,7 +221,7 @@ local VERSION = "0.9.4 Beta 11"
 local RELEASE_PROVENANCE = {
   project = "Psysia/PsyReaSFX",
   release_id = "PsyReaSFX/0.9.4-beta11",
-  source_sha256 = "d0580e55ce52a76096ed52ef5b5f464fbcc8c139c798f1eb4e93f8199a77cef4",
+  source_sha256 = "c3d5937b1e4bbce2ca88972a99d16622dd55cf5858d08112368922cce3e2e4f4",
   license = "PsyReaSFX Free Use and No Redistribution License 1.1",
   official_url = "https://github.com/Psysia/PsyReaSFX"
 }
@@ -50294,7 +50294,8 @@ function process_startup()
   local started = reaper.time_precise()
   local playing = reaper.GetPlayState and (reaper.GetPlayState() & 5) ~= 0
   local interactive = playing or state.preview or (state.interaction_until or 0) > started
-  session.deadline = started + (interactive and 0.012 or 0.024)
+  local idle_budget = WEBVIEW_MODE and QuickCatalog.reader and 0.024 or 0.036
+  session.deadline = started + (interactive and 0.012 or idle_budget)
   if WEBVIEW_MODE and not interactive then QuickCatalog.seek_first_match(started + 0.012) end
   local ok, failure = coroutine.resume(session.thread)
   local finished = reaper.time_precise()

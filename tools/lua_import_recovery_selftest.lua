@@ -137,4 +137,20 @@ assert(math.abs(state.startup_session.deadline - 10.012) < 0.0001, "playing tran
 process_startup()
 assert(not state.startup_session, "finished startup must unlock normal UI")
 assert(state.startup_metrics.frames == 3 and state.startup_metrics.seconds == 0)
+WEBVIEW_MODE = true
+for _, kind in ipairs({"prs", "soundminer"}) do
+  PsyReaSFXScope = {kind=kind}
+  local seeks = 0
+  QuickCatalog = {reader={}, seek_first_match=function() seeks = seeks + 1 end, finish=function() end}
+  WebUI = {}
+  reaper.GetPlayState = function() return 0 end
+  state.startup_session = {thread=coroutine.create(loading), started_at=now, phase="fixture"}
+  process_startup()
+  assert(math.abs(state.startup_session.deadline - now - 0.024) < 0.0001 and seeks == 1)
+  reaper.GetPlayState = function() return 4 end
+  process_startup()
+  assert(math.abs(state.startup_session.deadline - now - 0.012) < 0.0001 and seeks == 1,
+    "recording must shorten index work and suspend lookahead for either catalog")
+  process_startup()
+end
 print("Lua import recovery and loading lifecycle self-test passed")

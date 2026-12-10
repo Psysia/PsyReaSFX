@@ -26948,7 +26948,8 @@ function process_startup()
   local started = reaper.time_precise()
   local playing = reaper.GetPlayState and (reaper.GetPlayState() & 5) ~= 0
   local interactive = playing or state.preview or (state.interaction_until or 0) > started
-  session.deadline = started + (interactive and 0.012 or 0.024)
+  local idle_budget = WEBVIEW_MODE and QuickCatalog.reader and 0.024 or 0.036
+  session.deadline = started + (interactive and 0.012 or idle_budget)
   if WEBVIEW_MODE and not interactive then QuickCatalog.seek_first_match(started + 0.012) end
   local ok, failure = coroutine.resume(session.thread)
   local finished = reaper.time_precise()

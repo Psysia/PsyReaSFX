@@ -159,7 +159,7 @@ Detailed behavior, edge cases, dependencies, and shortcut suggestions are docume
 | Channel | Version | Notes |
 |---|---|---|
 | Stable | **0.9.3 WebView** | Default Windows x64 release, including the Beta 18 reliability fixes; requires ReaWebAPI. |
-| WebView beta | **0.9.4-beta11** | See startup progress in the results list until the first rows are ready to audition. |
+| WebView beta | **0.9.4-beta11** | PRS and Soundminer libraries read their private indexes in blocks. The list shows progress until the first matches are ready to audition. |
 | Previous WebView beta | **0.9.4-beta10** | Available in ReaPack Versions for rollback. |
 | Legacy-renderer beta | **0.9.2-beta4** | Available in Versions for rollback. |
 | Archived Stable | **0.9.1 / 0.9.0 / 0.8.5 / 0.7.23** | Retained in ReaPack Versions and GitHub Releases. |

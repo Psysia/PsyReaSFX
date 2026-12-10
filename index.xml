@@ -17,6 +17,8 @@ PsyReaSFX Neural Similarity. Built-in acoustic search and AI query search do not
       </metadata>
       <version name="0.9.4-beta11" author="Psysia" time="2026-12-10T00:00:00Z">
         <changelog><![CDATA[
+- PRS 自建库和导入的 Soundminer 库使用同一个读取器，分块读取各自的私有索引，恢复搜索时优先显示匹配素材。
+- PRS libraries and imported Soundminer catalogs use the same reader for their separate private indexes. Restored searches can show matching items before the full list is ready.
 - 在列表内显示启动阶段、索引读取百分比和已读素材数，首批结果出现时自动收起。
 - Show the startup stage, index read percentage and asset count in the results list until the first rows appear.
         ]]></changelog>
