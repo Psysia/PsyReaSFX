@@ -33,6 +33,7 @@ function begin_incremental_result_job(
     total = #(source or {}),
     matches = {},
     match_count = 0,
+    in_order = true,
     sort_index = 1,
     sort_chunk = math.max(1, math.floor(RESULT_SORT_CHUNK_SIZE)),
     stage = "filter",
@@ -198,11 +199,13 @@ function step_incremental_result_job(job, budget)
     local predicate = job.predicate
     local matches = job.matches
     local match_count = job.match_count
+    local in_order, less = job.in_order, job.less
     local index = job.index
     local total = job.total
     while index <= total and processed < budget do
       local value = source[index]
       if value and predicate(value) then
+        if in_order and match_count > 0 and less(value, matches[match_count]) then in_order = false end
         match_count = match_count + 1
         matches[match_count] = value
       end
@@ -211,10 +214,16 @@ function step_incremental_result_job(job, budget)
     end
     job.index = index
     job.match_count = match_count
+    job.in_order = in_order
 
     if index > total then
       job.source = nil
-      job.stage = "sort_chunks"
+      if in_order then
+        job.result, job.matches = matches, nil
+        job.select_index, job.stage = 1, "select"
+      else
+        job.stage = "sort_chunks"
+      end
     end
   elseif job.stage == "sort_chunks" then
     local count = job.match_count

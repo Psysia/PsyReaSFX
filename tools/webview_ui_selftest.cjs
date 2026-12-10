@@ -12,6 +12,59 @@ const displayVersion = JSON.parse(
 ).version.replace("-beta", " Beta ");
 const output = path.resolve(__dirname, "../dist/webview/verification");
 
+async function checkLoadingPanel(page, url) {
+  await page.goto(url, {waitUntil: "domcontentloaded"});
+  await page.waitForFunction(() => window.testHeldResponses.length === 1);
+  const panel = page.locator("#library-loading");
+  const meter = panel.getByRole("progressbar");
+  assert(await panel.isVisible(), "loading feedback must precede the host handshake");
+  assert.equal(await panel.locator("#loading-phase").textContent(), "正在连接宿主…");
+  assert.equal(await meter.getAttribute("aria-valuenow"), null);
+  await page.evaluate(() => {
+    window.testSetState({startup: {phase: "读取素材索引", indexPercent: 37}, loaded: 12345, count: 0});
+    window.testHoldMethod = "catalog.page";
+    window.testReleaseResponses();
+  });
+  await page.waitForFunction(() => document.querySelector("#loading-percent").textContent === "37%");
+  assert.equal(await meter.getAttribute("aria-valuenow"), "37");
+  assert.equal(await panel.locator("#loading-detail").textContent(), "已读取 12,345 条素材");
+  await page.locator("#search").focus();
+  fs.mkdirSync(output, {recursive: true});
+  await panel.screenshot({path: path.join(output, "startup-progress-zh.png")});
+  await page.evaluate(() => window.testSetState({language: "en"}));
+  await page.waitForFunction(() => document.querySelector("#loading-detail").textContent === "Loaded 12,345 assets");
+  assert.equal(await panel.locator("#loading-phase").textContent(), "Loading asset catalog");
+  await page.evaluate(() => window.testSetState({startup: {phase: "校验素材增量日志"}}));
+  assert.equal(await meter.getAttribute("aria-valuenow"), null);
+  assert.equal(await panel.locator("#loading-percent").textContent(), "");
+  await page.emulateMedia({reducedMotion: "reduce"});
+  assert.equal(await meter.locator("span").evaluate(el => getComputedStyle(el).animationName), "none");
+  await page.emulateMedia({reducedMotion: null});
+  await page.evaluate(() => window.testSetState({startup: {phase: "读取素材索引", failure: "fixture"}}));
+  assert(await meter.isHidden());
+  assert.equal(await panel.locator("#loading-phase").textContent(), "Catalog loading failed");
+  assert.match(await panel.locator("#loading-detail").textContent(), /reopen PsyReaSFX/);
+  await page.evaluate(() => window.testSetState({language: "zh"}));
+  assert.match(await panel.locator("#loading-detail").textContent(), /重新打开 PsyReaSFX/);
+  await page.evaluate(() => window.testSetState({startup: null, pending: true}));
+  await page.waitForFunction(() => window.testHeldResponses.length > 0);
+  assert.equal(await panel.locator("#loading-phase").textContent(), "正在准备素材列表…");
+  assert(await meter.isVisible());
+  assert(await page.locator("#search").evaluate(el => el === document.activeElement));
+  await page.evaluate(() => {
+    window.testSetState({pending: false, count: 500000});
+    window.testHoldMethod = null;
+    window.testReleaseResponses();
+  });
+  await page.waitForSelector(".result-row");
+  assert(await panel.isHidden(), "the first ordinary page must dismiss the panel");
+  await page.evaluate(() => window.testSetState({startup: {phase: "读取设置"}, count: 0, loaded: 0}));
+  assert(await panel.isVisible());
+  await page.evaluate(() => window.testSetState({startup: null, pending: false}));
+  assert(await panel.isHidden());
+  assert(await page.locator("#empty-state").isVisible());
+}
+
 async function checkCatalogTabs(page, url) {
   await page.goto(url);
   await page.waitForSelector(".result-row");
@@ -152,6 +205,7 @@ async function main() {
       const metadata = new Map();
       let metadataSelectionToken = 0;
       window.testHeldResponses = [];
+      if (new URL(location.href).searchParams.has("loadingPanel")) window.testHoldMethod = "session.ready";
       window.testReleaseResponses = () => {
         const responses = window.testHeldResponses.splice(0);
         for (const deliver of responses) deliver();
@@ -699,6 +753,7 @@ async function main() {
       console.log("Single-window catalog tabs passed in Edge");
       return;
     }
+    await checkLoadingPanel(page, `http://127.0.0.1:${server.address().port}/?loadingPanel`);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.waitForSelector(".result-row");
     assert.deepEqual(errors, [], "first workspace render must be error-free");
@@ -1034,6 +1089,7 @@ async function main() {
     await page.waitForFunction(() => window.testCalls.some(c => c.method === "startup.search" && !c.params.explicit));
     await page.evaluate(() => window.testSetState({startup: {phase: "读取素材索引", browseReady: true, browseRevision: 2}}));
     await page.getByText("首条.wav", {exact: true}).waitFor();
+    assert(await page.locator("#library-loading").isHidden(), "an early auditionable row must immediately dismiss the panel");
     await page.waitForFunction(() => document.querySelector("#result-count").textContent === "已显示 1 条 · 仍在读取");
     assert.equal(await page.locator("#result-scroll").getAttribute("aria-rowcount"), "-1");
     await page.evaluate(() => window.testSetState({language: "en"}));
@@ -2997,6 +3053,8 @@ async function main() {
     await page.goto(url.toString());
     await page.waitForFunction(() => window.testDisposed === true);
     assert.equal(await page.locator("#result-count").textContent(), "等待宿主");
+    assert(await page.locator("#library-loading").isVisible());
+    assert(await page.locator("#loading-meter").isHidden(), "connection failure must stop the progress bar");
     assert.equal(
       await page.locator(".result-row").count(),
       0,

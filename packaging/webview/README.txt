@@ -1,4 +1,4 @@
-PsyReaSFX 0.9.4 Beta 10 WebView - Windows x64 prerelease
+PsyReaSFX 0.9.4 Beta 11 WebView - Windows x64 prerelease
 
 The default stable release remains 0.9.3. This beta retains the Beta18 fixes.
 Setup prompts follow the Windows display language: Chinese for Chinese UI,
@@ -18,6 +18,8 @@ See docs/SOUNDMINER_FORMAT_zh-CN.md for supported formats and cache limits.
 Beta 10 shows matching rows during cold startup while PRS reads the rest of
 the active catalog. The full order and total follow when loading finishes.
 Beta 10 冷启动时会先显示已读到的匹配素材，完成整库读取后再显示完整排序和总数。
+Beta 11 shows a compact progress panel in the results list until the first rows appear.
+Beta 11 会在列表中显示启动进度，第一批素材出现时自动收起。
 Active journals or changes stop PRS imports. All original media use shared
 read-only access. The included PRS decoder streams WAV, AIFF, FLAC and MP3
 for audition. Unsupported formats, insertion, dragging and some analyses use private
@@ -60,7 +62,7 @@ ReaWebAPI is LGPL-3.0-or-later. Its license texts and third-party notices are in
 licenses/reawebapi. The complete corresponding source archive is in sources/.
 The 0.3.9.30-prs.3 compatibility build is modified; see licenses/reawebapi/PRS_PATCH.md.
 It retains dock/float fixes and adds bounded shared read-only source access.
-ReaPack users enable pre-releases and update only PsyReaSFX.lua to 0.9.4-beta10.
+ReaPack users enable pre-releases and update only PsyReaSFX.lua to 0.9.4-beta11.
 First launch prepares the included component. A known old component is upgraded
 after all REAPER windows close, with a completion message before reopening.
 No process is terminated. Initial native setup requires one REAPER restart;

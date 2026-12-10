@@ -173,6 +173,15 @@ assert(#serialized<2000,"tab persistence must remain small")
 local fields=split_tsv(serialized:gsub("\n$",""))
 AppState.set("workspace_tabs",nil)
 assert(workspace_tabs_load_setting(fields[2],fields[3]))
+AppState.set("search","")
+local migration_context
+workspace_tabs_write_settings({write=function(_, prefix, payload)
+  local saved = neural_json_decode(split_tsv(prefix .. payload)[3])
+  for _, tab in ipairs(saved.tabs) do
+    if tab.id == saved.active then migration_context = tab.context end
+  end
+end})
+assert(migration_context.search=="hello\tworld\n100%", "startup migration persisted the default search")
 workspace_tabs_initialize()
 assert(state.search=="hello\tworld\n100%" and state.view=="all" and state.results_dirty)
 assert(workspace_tab_by_id(state.workspace_tab_active).name=="My ### tab")

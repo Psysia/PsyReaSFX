@@ -23,6 +23,23 @@ local function protect_unreadable_index(path, reason)
   set_status(message, true)
 end
 
+-- Keep the normal read in native-sized blocks. Complete the last record so a
+-- quoted TSV escape, a UTF-8 sequence or a long row can cross the boundary.
+-- Binary mode preserves CR and NUL exactly as file:lines() did.
+function catalog_snapshot_blocks(file)
+  return function()
+    local block, reason = file:read(512 * 1024)
+    if reason then error(reason) end
+    if not block then return end
+    if block:sub(-1) ~= "\n" then
+      local tail, tail_error = file:read("*l")
+      if tail_error then error(tail_error) end
+      block = block .. (tail or "") .. "\n"
+    end
+    return block
+  end
+end
+
 function load_database()
   local file, open_error, open_code = io.open(DATABASE_FILE, "rb")
 
@@ -32,7 +49,13 @@ function load_database()
     end
     return
   end
-  if state.startup_session then state.startup_session.reader = file end
+  if state.startup_session then
+    state.startup_session.reader = file
+    if WEBVIEW_MODE then
+      local info = SoundminerReadOnly.stat(DATABASE_FILE)
+      state.startup_session.index_size = info and info.size
+    end
+  end
 
   local header_line, read_error = file:read("*l")
 
@@ -87,23 +110,33 @@ function load_database()
   invalidate_ucs_counts()
   AppState.set("database_ordered_assets", nil)
   local loaded = 0
-  local offer = WEBVIEW_MODE and state.startup_session and QuickCatalog.start_browse()
-  for line in file:lines() do
-    local asset, raw_path = database_asset_from_line(headers, line)
-
-    if asset then
-      local key = asset_path_sort_key(asset)
-      local existed = state.by_path[key] ~= nil
-      local current = add_loaded_database_asset(asset, key)
-      if offer and offer(current, key) then offer = nil end
-      if asset_positions and not existed then
-        asset_positions[key] = #state.assets
+  local session = state.startup_session
+  local offer = WEBVIEW_MODE and session and QuickCatalog.start_browse(headers)
+  if session and session.index_size then session.index_bytes = file:seek() end
+  for block in catalog_snapshot_blocks(file) do
+    local position, block_start = 1, session and session.index_bytes
+    while position <= #block do
+      local last = block:find("\n", position, true)
+      local asset, raw_path = database_asset_from_line(headers, block:sub(position, last - 1))
+      if asset then
+        local key = asset_path_sort_key(asset)
+        local existed = asset_positions and state.by_path[key]
+        local current = add_loaded_database_asset(asset, key)
+        if offer and offer(current, key) then offer = nil end
+        if asset_positions and not existed then
+          asset_positions[key] = #state.assets
+        end
+      elseif raw_path ~= "" then
+        ignored = ignored + 1
       end
-    elseif raw_path ~= "" then
-      ignored = ignored + 1
+      position = last + 1
+      loaded = loaded + 1
+      if loaded % 64 == 0 then
+        if block_start then session.index_bytes = block_start + last end
+        startup_checkpoint("读取素材索引")
+      end
     end
-    loaded = loaded + 1
-    if loaded % 64 == 0 then startup_checkpoint("读取素材索引") end
+    if block_start then session.index_bytes = block_start + #block end
   end
 
   file:close()
@@ -124,7 +157,7 @@ function load_database()
   end
 end
 
-function database_asset_from_line(headers, line)
+function database_asset_from_line(headers, line, preview_only)
   local asset, position = {}, 1
   local escaped = line:find("%", 1, true) ~= nil
   for _, field in ipairs(headers) do
@@ -134,7 +167,7 @@ function database_asset_from_line(headers, line)
     position = last and last + 1 or #line + 1
   end
   local raw_path = asset.path or ""
-  return normalize_database_asset(asset), raw_path
+  return normalize_database_asset(asset, preview_only), raw_path
 end
 
 function database_asset_from_values(headers, values)
@@ -145,7 +178,7 @@ function database_asset_from_values(headers, values)
   return normalize_database_asset(asset)
 end
 
-function normalize_database_asset(asset)
+function normalize_database_asset(asset, preview_only)
   if not asset.path or asset.path == ""
     or is_ignored_media_path(asset.path) then
     return nil
@@ -180,7 +213,7 @@ function normalize_database_asset(asset)
   if asset.fingerprint ~= ""
     and not fingerprint_metadata_is_compatible(asset) then
     clear_asset_fingerprint(asset)
-    mark_database_snapshot_dirty()
+    if not preview_only then mark_database_snapshot_dirty() end
   end
   asset.last_seen = tonumber(asset.last_seen) or 0
   asset.artwork_path = tostring(asset.artwork_path or "")
@@ -445,7 +478,9 @@ end
 function write_database_asset_line(file, asset)
   local fields = database_asset_values(asset)
   for index, value in ipairs(fields) do
-    fields[index] = escape_tsv(value)
+    -- table.concat formats numeric fields identically and empty cells have
+    -- no escapes. Both are frequent in saved metadata.
+    if value ~= "" and type(value) ~= "number" then fields[index] = escape_tsv(value) end
   end
   return file:write(table.concat(fields, "\t"), "\n")
 end
@@ -457,9 +492,11 @@ function save_database_now()
 
   if not file then
     set_status("无法保存索引", true)
-    return
+    return false
   end
 
+  local startup = state.startup_session
+  if startup then startup.migration_writer = file end
   local next_generation =
     math.floor(tonumber(state.database_generation) or 0) + 1
   file:write(
@@ -474,15 +511,19 @@ function save_database_now()
   -- Catalog order has no persistence semantics; result views perform their
   -- own deterministic sort. Avoid a second 500k-entry array and O(n log n)
   -- sort in the rare synchronous durability fallback.
-  for _, asset in ipairs(state.assets) do
+  for index, asset in ipairs(state.assets) do
     if not write_database_asset_line(file, asset) then
-      file:close()
+      file:abort()
+      if startup then startup.migration_writer = nil end
       set_status("无法保存索引", true)
       return false
     end
+    if startup and index % 128 == 0 then startup_checkpoint() end
   end
 
-  if not file:close() then
+  local committed = file:close()
+  if startup then startup.migration_writer = nil end
+  if not committed then
     set_status("无法保存索引", true)
     return false
   end
@@ -26631,6 +26672,7 @@ function cleanup()
   end
   if state.startup_session then
     if state.preview then stop_preview() end
+    if state.startup_session.migration_writer then state.startup_session.migration_writer:abort() end
     if state.retired_preview_sources and #state.retired_preview_sources > 0 then
       cleanup_retired_preview_sources(true)
     end
@@ -26903,18 +26945,20 @@ AppState.set("startup_session", {
 function process_startup()
   local session = state.startup_session
   if not session or session.failure then return end
-  -- Idle startup is a short bounded burst. Fewer defer gaps reduce time to
-  -- the first usable catalog; playback keeps the shorter 12ms slice.
-  local playing = reaper.GetPlayState and (reaper.GetPlayState() & 1) ~= 0
   local started = reaper.time_precise()
-  local interactive = playing or state.preview or (WEBVIEW_MODE and QuickCatalog and QuickCatalog.reader)
-  session.deadline = started + (interactive and 0.012 or 0.036)
+  local playing = reaper.GetPlayState and (reaper.GetPlayState() & 5) ~= 0
+  local interactive = playing or state.preview or (state.interaction_until or 0) > started
+  local idle_budget = WEBVIEW_MODE and QuickCatalog.reader and 0.024 or 0.036
+  session.deadline = started + (interactive and 0.012 or idle_budget)
+  if WEBVIEW_MODE and not interactive then QuickCatalog.seek_first_match(started + 0.012) end
   local ok, failure = coroutine.resume(session.thread)
   local finished = reaper.time_precise()
   session.frames = (session.frames or 0) + 1
   session.cpu = (session.cpu or 0) + finished - started
   session.maximum_frame = math.max(session.maximum_frame or 0, finished - started)
   if not ok then
+    if WEBVIEW_MODE then QuickCatalog.finish() end
+    if session.migration_writer then session.migration_writer:abort(); session.migration_writer = nil end
     if session.reader then
       pcall(function() session.reader:close() end)
       session.reader = nil

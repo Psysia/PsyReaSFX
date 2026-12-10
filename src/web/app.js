@@ -173,6 +173,8 @@ let snapshot;
 let quickSequence = 0;
 let quickDraft = restored?.quickDraft ?? null;
 let page;
+let awaitingFirstPage = true;
+let openingProblem;
 let pageSequence = 0;
 let selectionIntent = 0;
 let pageRequestAgain = false;
@@ -784,6 +786,41 @@ function attachResultActions(row, asset, early) {
   };
 }
 
+function updateLoadingPanel() {
+  const startup = snapshot?.startup;
+  const hasRows = Boolean(page?.items.length);
+  if (!startup && snapshot && ((hasRows && !page.early) || (!snapshot.pending && snapshot.count === 0)))
+    awaitingFirstPage = false;
+  const panel = $("library-loading");
+  panel.hidden = hasRows || (!startup && !awaitingFirstPage);
+  if (panel.hidden) return;
+
+  const problem = startup?.failure ? "索引加载失败" : openingProblem;
+  const phase = problem || startup?.phase || (!host ? "正在连接宿主…" :
+    snapshot ? "正在准备素材列表…" : "正在打开素材库…");
+  const heading = $("loading-phase");
+  const label = localizer.text(phase);
+  if (heading.textContent !== label) heading.textContent = label;
+  const meter = $("loading-meter");
+  meter.hidden = Boolean(problem);
+  const percent = !problem && Number.isInteger(startup?.indexPercent) ? clamp(startup.indexPercent, 0, 100) : null;
+  if (percent === null) {
+    meter.removeAttribute("aria-valuenow");
+    meter.style.removeProperty("--read-progress");
+  } else {
+    meter.setAttribute("aria-valuenow", percent);
+    meter.style.setProperty("--read-progress", `${percent}%`);
+  }
+  $("loading-percent").textContent = percent === null ? "" : `${percent}%`;
+  const loaded = snapshot?.loaded || 0;
+  const detail = $("loading-detail");
+  const message = problem ? localizer.text("请关闭此窗口并重新打开 PsyReaSFX。") :
+    startup && loaded > 0 ? (loaded === 1 ? localizer.text("已读取 1 条素材") :
+      localizer.text("已读取 %d 条素材").replace("%d", loaded.toLocaleString(prefs.language))) : "";
+  detail.hidden = !message;
+  if (detail.textContent !== message) detail.textContent = message;
+}
+
 function renderRows() {
   if (!page) return;
   const rows = $("visible-rows");
@@ -931,6 +968,7 @@ function renderRows() {
   rows.style.transform =
     `translateY(${page.offset * prefs.rowHeight}px)`;
   rows.replaceChildren(fragment);
+  updateLoadingPanel();
   if (focusedPath) {
     const focusedRow = [...rows.children].find((row) => row.dataset.path === focusedPath);
     if (focusedRow && !page.early) focusedRow.tabIndex = -1;
@@ -1099,6 +1137,7 @@ function requestPage(force = true) {
           continue;
         }
         if (snapshot?.startup || (page?.early && result.pending)) break;
+        openingProblem = null;
         lastPageKey = key;
         page = result;
         if (!detailWave && snapshot?.selected) {
@@ -1122,6 +1161,10 @@ function requestPage(force = true) {
         )
           pageRetry = later(() => requestPage(), 850);
       } catch (error) {
+        if (awaitingFirstPage && !page?.items.length) {
+          openingProblem = "索引加载失败";
+          updateLoadingPanel();
+        }
         report(error);
         break;
       }
@@ -1675,6 +1718,8 @@ function applySnapshot(next) {
   $("no-results").hidden =
     !ready || !next.loaded || next.count > 0 || next.pending;
   if (next.startup && !previous?.startup) {
+    awaitingFirstPage = true;
+    openingProblem = null;
     ++pageSequence;
     $("result-scroll").scrollTop = 0;
     setQuickPage();
@@ -1703,6 +1748,7 @@ function applySnapshot(next) {
       action(command)("catalog.query", {search: quickDraft, view: "all"});
     quickDraft = null;
   }
+  updateLoadingPanel();
   for (const id of [
     "play",
     "stop",
@@ -5039,8 +5085,10 @@ function connect(scopedHost) {
       (host.session.catalogScope?.kind === "soundminer" ? ` · ${host.session.catalogScope.name}` : "");
   }
   renderCatalogTabs(host.session);
+  updateLoadingPanel();
 }
 if (initialHost) connect(initialHost);
+else updateLoadingPanel();
 function remember() {
   const context = metadataContextKey();
   if (context && Object.keys(dirtyFields).length)
@@ -5056,6 +5104,11 @@ return {
   connect, dispose, remember, applySnapshot,
   drop: (payload) => receiveFolderDrop(payload).catch(report),
   dropError: (error) => { $("add-library").title = `拖入文件夹暂不可用，可点击添加来源。${error.message}`; },
-  connectionError: (error) => { $("result-count").textContent = "等待宿主"; report(error); },
+  connectionError: (error) => {
+    openingProblem = "无法连接宿主";
+    updateLoadingPanel();
+    $("result-count").textContent = "等待宿主";
+    report(error);
+  },
 };
 }

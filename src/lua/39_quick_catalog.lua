@@ -31,8 +31,13 @@ do
     f:close()
     return {signature=signature, generation=generation, fields=pos, start=start, offset=start}
   end
+  local function stop_lookahead(s)
+    if s.lookahead_file then s.lookahead_file:close(); s.lookahead_file = nil end
+    s.lookahead = nil
+  end
   local function close(s, publish)
     if not s then return end
+    stop_lookahead(s)
     if s.file then s.file:close(); s.file=nil end
     if s.id then reaper.PRS_Quick_Close(s.id,publish==true);s.id=nil end
   end
@@ -144,10 +149,72 @@ do
       description=utf8_prefix(asset.description or "", 1024), keywords=utf8_prefix(asset.keywords or "", 512)}
   end
 
-  -- Feed the automatic first page from the authoritative loader itself. Never
-  -- expose a base row superseded or deleted by the journal. No second walk of
-  -- the TSV or the audio directories is needed, even on the first launch.
-  function Q.start_browse()
+  -- A selective restored search may have its first match near EOF. Search
+  -- private TSV blocks for a literal, then run the real view predicate on each
+  -- candidate. The normal loader remains authoritative for escapes, derived
+  -- fields, negative terms, ordering and totals.
+  -- Most blocks in a selective search contain no candidate. Test a short
+  -- prefix with native literal finds before allocating a lowercase block.
+  local function literal_prefixes(needle)
+    local prefixes = {""}
+    for index = 1, math.min(3, #needle) do
+      local byte = needle:sub(index, index)
+      local upper = byte:upper()
+      for i = #prefixes, 1, -1 do
+        local prefix = prefixes[i]
+        if upper ~= byte then prefixes[#prefixes + 1] = prefix .. upper end
+        prefixes[i] = prefix .. byte
+      end
+    end
+    return prefixes
+  end
+  local function block_contains_prefix(block, prefixes)
+    for _, prefix in ipairs(prefixes) do
+      if block:find(prefix, 1, true) then return true end
+    end
+    return false
+  end
+  local function look_ahead(s, headers, needle, offer)
+    local file = io.open(DATABASE_FILE, "rb")
+    if not file then return end
+    s.lookahead_file = file
+    if not file:seek("set", s.start) then return end
+    local prefixes = literal_prefixes(needle)
+    for block in catalog_snapshot_blocks(file) do
+      local folded = block_contains_prefix(block, prefixes) and block:lower()
+      local position = 1
+      while folded do
+        local hit = folded:find(needle, position, true)
+        if not hit then break end
+        local first = hit
+        -- Extremely long rows can wait for the authoritative loader.
+        local floor = math.max(position, hit - 65536)
+        while first > floor and block:byte(first - 1) ~= 10 do first = first - 1 end
+        local last = block:find("\n", hit, true)
+        if (first == position or block:byte(first - 1) == 10) and last - first <= 65536 then
+          local asset = database_asset_from_line(headers, block:sub(first, last - 1), true)
+          if asset and offer(asset, asset_path_sort_key(asset)) then return end
+          if #s.browse.assets > 0 then s.browse.found_ahead = true end
+        end
+        position = last + 1
+        if reaper.time_precise() >= s.lookahead_deadline then coroutine.yield() end
+      end
+      if reaper.time_precise() >= s.lookahead_deadline then coroutine.yield() end
+    end
+  end
+  function Q.seek_first_match(deadline)
+    local s = Q.reader
+    if not s or not s.lookahead then return end
+    if (#s.browse.assets > 0 and not s.browse.found_ahead) or WebUI.early_search ~= nil or state.persistence_read_only then
+      stop_lookahead(s)
+      return
+    end
+    s.lookahead_deadline = deadline
+    local ok = coroutine.resume(s.lookahead)
+    if not ok or coroutine.status(s.lookahead) == "dead" then stop_lookahead(s) end
+  end
+
+  function Q.start_browse(headers)
     local s = Q.reader or Q.page_reader
     local context = Q.startup_context()
     local key = screen_context(context)
@@ -157,11 +224,12 @@ do
     local saved = read_saved_page(s, key, libraries)
     local browse = {key=key, saved=saved, revision=1, libraries=libraries}
     s.browse = browse
-    if saved.items or s ~= Q.reader then return end
+    if saved.items then WebUI.next_publish = 0; return end
+    if s ~= Q.reader then return end
     local matches, less = results_filter_predicate(context), result_sort_comparator(context)
     local items, seen = {}, {}
     browse.assets, browse.less = items, less
-    return function(asset, path)
+    local function offer(asset, path)
       if not seen[path] and not s.shadow[path] and asset.ready then
         -- Library roots may have been renamed since the TSV was saved. Resolve
         -- bindings on a private view of the record, leaving the loader's dirty
@@ -171,9 +239,21 @@ do
         if matches(candidate) then
           items[#items + 1], seen[path] = candidate, true
           browse.revision = browse.revision + 1
+          if #items == 1 then WebUI.next_publish = 0 end
         end
       end
       return #items >= 32
+    end
+    local needle
+    for _, term in ipairs(compile_search_terms(context.search or "")) do
+      if not term.exclude and #term.wanted >= 2 and not term.wanted:find("[%c%%]")
+        and (not needle or #term.wanted > #needle) then needle = term.wanted end
+    end
+    if needle and headers then
+      s.lookahead = coroutine.create(function() look_ahead(s, headers, needle, offer) end)
+    end
+    return function(asset, path)
+      return browse.found_ahead or offer(asset, path)
     end
   end
 

@@ -79,6 +79,26 @@ for _, path in ipairs({ "C:/__MACOSX/file.wav", "C:/.AppleDouble/file.wav", "C:/
 end
 assert(not is_ignored_media_path("C:/library/normal.wav"))
 
+do
+  local contents = "\n" .. string.rep("x", 512 * 1024 - 2) .. "\n"
+    .. "中%09文\r\n" .. string.rep("y", 1024 * 1024) .. "\0tail"
+  local file = assert(io.tmpfile())
+  assert(file:write(contents))
+  assert(file:seek("set", 0))
+  local blocks = {}
+  for block in catalog_snapshot_blocks(file) do blocks[#blocks + 1] = block end
+  assert(table.concat(blocks) == contents .. "\n", "lost a boundary, CR, NUL or unterminated last row")
+  file:close()
+  for _, fail_on in ipairs({"number", "string"}) do
+    local read = function(_, kind)
+      if type(kind) == fail_on then return nil, "fixture read failure" end
+      return "partial"
+    end
+    local ok, err = pcall(catalog_snapshot_blocks({read=read}))
+    assert(not ok and tostring(err):find("fixture read failure", 1, true))
+  end
+end
+
 local function fresh_state()
   return { assets = {}, by_path = {}, favorites = {}, selected_set = {},
     ucs_pending_lookup = {}, ucs_pending_count = 0,
@@ -131,6 +151,12 @@ if not real_snapshot then
     local file = {}
     function file:read(kind)
       if kind == "*a" then return content end
+      if type(kind) == "number" then
+        if position > #content then return nil end
+        local data = content:sub(position, position + kind - 1)
+        position = position + #data
+        return data
+      end
       local last = content:find("\n", position, true)
       if not last then return nil end
       local line = content:sub(position, last - 1)

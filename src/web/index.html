@@ -221,14 +221,19 @@
           </div>
           <div id="filter-bar" hidden aria-label="当前筛选条件"></div>
           <div id="column-head" class="column-head" role="row"></div>
-          <div
-            id="result-scroll"
-            role="grid"
-            aria-label="声音检索结果"
-            tabindex="0"
-          >
-            <div id="result-space"></div>
-            <div id="visible-rows"></div>
+          <div class="result-viewport">
+            <div id="result-scroll" role="grid" aria-label="声音检索结果" tabindex="0">
+              <div id="result-space"></div>
+              <div id="visible-rows"></div>
+            </div>
+            <div id="library-loading">
+              <div class="loading-heading">
+                <strong id="loading-phase" role="status">PsyReaSFX</strong>
+                <span id="loading-percent" aria-hidden="true"></span>
+              </div>
+              <div id="loading-meter" role="progressbar" aria-labelledby="loading-phase" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+              <div id="loading-detail" hidden></div>
+            </div>
           </div>
           <div id="empty-state" hidden>
             <h2 id="empty-title">建立你的声音工作区</h2>
