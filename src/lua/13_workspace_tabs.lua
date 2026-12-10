@@ -443,7 +443,9 @@ function workspace_tabs_apply_scroll()
 end
 
 function workspace_tabs_write_settings(file)
-  workspace_tabs_track()
+  -- A startup migration can save settings before the active tab is restored.
+  -- Its loaded context is already authoritative until initialization applies it.
+  if not state.workspace_tabs_loaded then workspace_tabs_track() end
   local tabs = {}
   for _, tab in ipairs(state.workspace_tabs) do
     tabs[#tabs+1] = { id=tab.id, number=tab.number, name=tab.name, context=copy_fields(tab.context, context_keys) }

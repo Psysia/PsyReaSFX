@@ -124,6 +124,9 @@ local advancing_clock=0
 local limited=begin_incremental_result_job(assets,function() return true end,less_name)
 step_incremental_result_frame(limited,1,function() advancing_clock=advancing_clock+0.01 return advancing_clock end,0.008)
 assert(limited.index==2,"expired frame budget must stop after one bounded stage")
+local ordered = begin_incremental_result_job(frame_results, function() return true end, less_name)
+step_incremental_result_job(ordered, #frame_results)
+assert(ordered.stage == "select" and #ordered.result == #frame_results, "already ordered rows were sorted again")
 print(string.format("Result frame grouping: %d defer steps -> %d frames; exact order preserved",steps,frames))
 
 -- Differential check of the resumable ping-pong merge against table.sort. Tiny

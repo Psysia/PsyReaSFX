@@ -42,11 +42,12 @@ def run_case(args, automatic):
                 name = f"field {i}" if i < rows-1 else "needle"
                 path = str(wav) if not automatic and i==rows-1 else f"C:/synthetic/{i}.wav"
                 if automatic and i < 4:
-                    name = ["000 field deleted", "000 field pending", "unrelated sound", "001 field audition"][i]
+                    name = ["000 field deleted needle", "000 field pending Needle", "unrelated sound", "001 field audition"][i]
                     if i == 3:
                         path = str(wav)
                 ready = int(automatic and i != 1)
-                row = f"{path}\t{name}\t1\t2\tfixture description\tFixture library\t{ready}"
+                description = "needle in description" if automatic and i == 2 else "fixture description"
+                row = f"{path}\t{name}\t1\t2\t{description}\tFixture library\t{ready}"
                 offsets.append((str(f.tell()).encode(), row.lower().encode()))
                 f.write(row.encode()+b"\n")
         identity = 1  # same synthetic stat as lua_shared_readonly_fixture.lua
@@ -246,6 +247,23 @@ for i=1,150 do
       assert(m.ok and m.result and first_pcm,m.error or "preview did not play")
       if automatic then
         assert(not QuickCatalog.reader.id and hydrated < 50000)
+        local s, context = QuickCatalog.reader, QuickCatalog.startup_context()
+        local original_browse, original_visible, original_search = s.browse, s.visible, context.search
+        context.search = "name:NeEdLe -excluded"
+        local headers = {"path","name","duration","channels","description","library","ready"}
+        assert(QuickCatalog.start_browse(headers) and s.lookahead)
+        for i = 1, 1000 do
+          QuickCatalog.seek_first_match(fixture_clock() + 0.002)
+          if not s.lookahead then break end
+        end
+        assert(not s.lookahead and not s.lookahead_file)
+        local page = QuickCatalog.first_page()
+        assert(page.partial and not page.total and #page.items == 1)
+        assert(page.items[1].name == "needle" and QuickCatalog.asset(page.items[1].path),
+          "a deleted, hidden or wrong-field match escaped the lookahead predicate")
+        assert(#AppState.raw.assets < 50000, "lookahead waited for full hydration")
+        context.search, s.browse, s.visible = original_search, original_browse, original_visible
+        assert(QuickCatalog.asset(AppState.raw.preview_path))
         local journal=assert(io.open(arg[2].."/Scripts/PsyReaSFX/index_v3.journal", "ab"))
         journal:write("changed"); journal:close()
         assert(not QuickCatalog.asset(AppState.raw.preview_path) and not QuickCatalog.first_page().items)
@@ -256,6 +274,10 @@ for i=1,150 do
     end
     if not clicked and m.event=="state" and m.data.startup then
       if automatic and m.data.startup.browseReady and (m.data.startup.browseRevision or 0)>1 then
+        local percent = m.data.startup.indexPercent
+        assert(m.data.startup.phase == "读取素材索引" and type(percent) == "number" and percent >= 0 and percent <= 100,
+          "the active private index did not report measured progress")
+        assert(math.abs(percent - m.data.loaded * 100 / 50000) < 3, "progress differs from this uniform fixture")
         incoming=request("bench", "startup.search", {query="", explicit=false})
       elseif not automatic and m.data.startup.indexed then
         incoming=request("bench", "startup.search", {query="needle", explicit=true})

@@ -2513,6 +2513,11 @@ function webview_publish()
   if state.startup_session and WebUI.early_search ~= nil then
     browsing = {search=WebUI.early_search, view="all", sort_mode=browsing.sort_mode, sort_desc=browsing.sort_desc}
   end
+  local startup = state.startup_session
+  local index_percent
+  if startup and startup.phase == "读取素材索引" and startup.index_bytes and (startup.index_size or 0) > 0 then
+    index_percent = math.min(100, math.floor(startup.index_bytes * 100 / startup.index_size))
+  end
   local snapshot = {
     catalogScope = SoundminerCatalog.current(),
     catalogTabs = CatalogWindow and CatalogWindow.tabs() or nil,
@@ -2545,9 +2550,10 @@ function webview_publish()
     waveReadyRevision = state.wave_ready_revision or 0,
     loaded = #state.assets,
     pending = results_pending(),
-    startup = state.startup_session and {
-      phase = state.startup_session.phase,
-      failure = state.startup_session.failure,
+    startup = startup and {
+      phase = startup.phase,
+      failure = startup.failure,
+      indexPercent = index_percent,
       quickSearch = QuickCatalog and QuickCatalog.reader ~= nil or false,
       browseReady = startup_context ~= nil and startup_reader ~= nil,
       browseRevision = startup_reader and startup_reader.browse and startup_reader.browse.revision or 0,

@@ -221,7 +221,7 @@ local VERSION = "0.9.2 Beta 4"
 local RELEASE_PROVENANCE = {
   project = "Psysia/PsyReaSFX",
   release_id = "PsyReaSFX/0.9.2-beta4",
-  source_sha256 = "9487945c4d01cff9f481dd87d2ad7221c8d8d96e4a4044f8f62309935f0d0821",
+  source_sha256 = "2cc704048ce24ed2f42544e7d39c896c368bc0c0375df3c978d7ebb463165454",
   license = "PsyReaSFX Free Use and No Redistribution License 1.1",
   official_url = "https://github.com/Psysia/PsyReaSFX"
 }
@@ -5891,7 +5891,9 @@ function workspace_tabs_apply_scroll()
 end
 
 function workspace_tabs_write_settings(file)
-  workspace_tabs_track()
+  -- A startup migration can save settings before the active tab is restored.
+  -- Its loaded context is already authoritative until initialization applies it.
+  if not state.workspace_tabs_loaded then workspace_tabs_track() end
   local tabs = {}
   for _, tab in ipairs(state.workspace_tabs) do
     tabs[#tabs+1] = { id=tab.id, number=tab.number, name=tab.name, context=copy_fields(tab.context, context_keys) }
@@ -12014,6 +12016,7 @@ function begin_incremental_result_job(
     total = #(source or {}),
     matches = {},
     match_count = 0,
+    in_order = true,
     sort_index = 1,
     sort_chunk = math.max(1, math.floor(RESULT_SORT_CHUNK_SIZE)),
     stage = "filter",
@@ -12179,11 +12182,13 @@ function step_incremental_result_job(job, budget)
     local predicate = job.predicate
     local matches = job.matches
     local match_count = job.match_count
+    local in_order, less = job.in_order, job.less
     local index = job.index
     local total = job.total
     while index <= total and processed < budget do
       local value = source[index]
       if value and predicate(value) then
+        if in_order and match_count > 0 and less(value, matches[match_count]) then in_order = false end
         match_count = match_count + 1
         matches[match_count] = value
       end
@@ -12192,10 +12197,16 @@ function step_incremental_result_job(job, budget)
     end
     job.index = index
     job.match_count = match_count
+    job.in_order = in_order
 
     if index > total then
       job.source = nil
-      job.stage = "sort_chunks"
+      if in_order then
+        job.result, job.matches = matches, nil
+        job.select_index, job.stage = 1, "select"
+      else
+        job.stage = "sort_chunks"
+      end
     end
   elseif job.stage == "sort_chunks" then
     local count = job.match_count
@@ -13517,8 +13528,13 @@ do
     f:close()
     return {signature=signature, generation=generation, fields=pos, start=start, offset=start}
   end
+  local function stop_lookahead(s)
+    if s.lookahead_file then s.lookahead_file:close(); s.lookahead_file = nil end
+    s.lookahead = nil
+  end
   local function close(s, publish)
     if not s then return end
+    stop_lookahead(s)
     if s.file then s.file:close(); s.file=nil end
     if s.id then reaper.PRS_Quick_Close(s.id,publish==true);s.id=nil end
   end
@@ -13630,10 +13646,72 @@ do
       description=utf8_prefix(asset.description or "", 1024), keywords=utf8_prefix(asset.keywords or "", 512)}
   end
 
-  -- Feed the automatic first page from the authoritative loader itself. Never
-  -- expose a base row superseded or deleted by the journal. No second walk of
-  -- the TSV or the audio directories is needed, even on the first launch.
-  function Q.start_browse()
+  -- A selective restored search may have its first match near EOF. Search
+  -- private TSV blocks for a literal, then run the real view predicate on each
+  -- candidate. The normal loader remains authoritative for escapes, derived
+  -- fields, negative terms, ordering and totals.
+  -- Most blocks in a selective search contain no candidate. Test a short
+  -- prefix with native literal finds before allocating a lowercase block.
+  local function literal_prefixes(needle)
+    local prefixes = {""}
+    for index = 1, math.min(3, #needle) do
+      local byte = needle:sub(index, index)
+      local upper = byte:upper()
+      for i = #prefixes, 1, -1 do
+        local prefix = prefixes[i]
+        if upper ~= byte then prefixes[#prefixes + 1] = prefix .. upper end
+        prefixes[i] = prefix .. byte
+      end
+    end
+    return prefixes
+  end
+  local function block_contains_prefix(block, prefixes)
+    for _, prefix in ipairs(prefixes) do
+      if block:find(prefix, 1, true) then return true end
+    end
+    return false
+  end
+  local function look_ahead(s, headers, needle, offer)
+    local file = io.open(DATABASE_FILE, "rb")
+    if not file then return end
+    s.lookahead_file = file
+    if not file:seek("set", s.start) then return end
+    local prefixes = literal_prefixes(needle)
+    for block in catalog_snapshot_blocks(file) do
+      local folded = block_contains_prefix(block, prefixes) and block:lower()
+      local position = 1
+      while folded do
+        local hit = folded:find(needle, position, true)
+        if not hit then break end
+        local first = hit
+        -- Extremely long rows can wait for the authoritative loader.
+        local floor = math.max(position, hit - 65536)
+        while first > floor and block:byte(first - 1) ~= 10 do first = first - 1 end
+        local last = block:find("\n", hit, true)
+        if (first == position or block:byte(first - 1) == 10) and last - first <= 65536 then
+          local asset = database_asset_from_line(headers, block:sub(first, last - 1), true)
+          if asset and offer(asset, asset_path_sort_key(asset)) then return end
+          if #s.browse.assets > 0 then s.browse.found_ahead = true end
+        end
+        position = last + 1
+        if reaper.time_precise() >= s.lookahead_deadline then coroutine.yield() end
+      end
+      if reaper.time_precise() >= s.lookahead_deadline then coroutine.yield() end
+    end
+  end
+  function Q.seek_first_match(deadline)
+    local s = Q.reader
+    if not s or not s.lookahead then return end
+    if (#s.browse.assets > 0 and not s.browse.found_ahead) or WebUI.early_search ~= nil or state.persistence_read_only then
+      stop_lookahead(s)
+      return
+    end
+    s.lookahead_deadline = deadline
+    local ok = coroutine.resume(s.lookahead)
+    if not ok or coroutine.status(s.lookahead) == "dead" then stop_lookahead(s) end
+  end
+
+  function Q.start_browse(headers)
     local s = Q.reader or Q.page_reader
     local context = Q.startup_context()
     local key = screen_context(context)
@@ -13643,11 +13721,12 @@ do
     local saved = read_saved_page(s, key, libraries)
     local browse = {key=key, saved=saved, revision=1, libraries=libraries}
     s.browse = browse
-    if saved.items or s ~= Q.reader then return end
+    if saved.items then WebUI.next_publish = 0; return end
+    if s ~= Q.reader then return end
     local matches, less = results_filter_predicate(context), result_sort_comparator(context)
     local items, seen = {}, {}
     browse.assets, browse.less = items, less
-    return function(asset, path)
+    local function offer(asset, path)
       if not seen[path] and not s.shadow[path] and asset.ready then
         -- Library roots may have been renamed since the TSV was saved. Resolve
         -- bindings on a private view of the record, leaving the loader's dirty
@@ -13657,9 +13736,21 @@ do
         if matches(candidate) then
           items[#items + 1], seen[path] = candidate, true
           browse.revision = browse.revision + 1
+          if #items == 1 then WebUI.next_publish = 0 end
         end
       end
       return #items >= 32
+    end
+    local needle
+    for _, term in ipairs(compile_search_terms(context.search or "")) do
+      if not term.exclude and #term.wanted >= 2 and not term.wanted:find("[%c%%]")
+        and (not needle or #term.wanted > #needle) then needle = term.wanted end
+    end
+    if needle and headers then
+      s.lookahead = coroutine.create(function() look_ahead(s, headers, needle, offer) end)
+    end
+    return function(asset, path)
+      return browse.found_ahead or offer(asset, path)
     end
   end
 
@@ -20612,6 +20703,23 @@ local function protect_unreadable_index(path, reason)
   set_status(message, true)
 end
 
+-- Keep the normal read in native-sized blocks. Complete the last record so a
+-- quoted TSV escape, a UTF-8 sequence or a long row can cross the boundary.
+-- Binary mode preserves CR and NUL exactly as file:lines() did.
+function catalog_snapshot_blocks(file)
+  return function()
+    local block, reason = file:read(512 * 1024)
+    if reason then error(reason) end
+    if not block then return end
+    if block:sub(-1) ~= "\n" then
+      local tail, tail_error = file:read("*l")
+      if tail_error then error(tail_error) end
+      block = block .. (tail or "") .. "\n"
+    end
+    return block
+  end
+end
+
 function load_database()
   local file, open_error, open_code = io.open(DATABASE_FILE, "rb")
 
@@ -20621,7 +20729,13 @@ function load_database()
     end
     return
   end
-  if state.startup_session then state.startup_session.reader = file end
+  if state.startup_session then
+    state.startup_session.reader = file
+    if WEBVIEW_MODE then
+      local info = SoundminerReadOnly.stat(DATABASE_FILE)
+      state.startup_session.index_size = info and info.size
+    end
+  end
 
   local header_line, read_error = file:read("*l")
 
@@ -20676,23 +20790,33 @@ function load_database()
   invalidate_ucs_counts()
   AppState.set("database_ordered_assets", nil)
   local loaded = 0
-  local offer = WEBVIEW_MODE and state.startup_session and QuickCatalog.start_browse()
-  for line in file:lines() do
-    local asset, raw_path = database_asset_from_line(headers, line)
-
-    if asset then
-      local key = asset_path_sort_key(asset)
-      local existed = state.by_path[key] ~= nil
-      local current = add_loaded_database_asset(asset, key)
-      if offer and offer(current, key) then offer = nil end
-      if asset_positions and not existed then
-        asset_positions[key] = #state.assets
+  local session = state.startup_session
+  local offer = WEBVIEW_MODE and session and QuickCatalog.start_browse(headers)
+  if session and session.index_size then session.index_bytes = file:seek() end
+  for block in catalog_snapshot_blocks(file) do
+    local position, block_start = 1, session and session.index_bytes
+    while position <= #block do
+      local last = block:find("\n", position, true)
+      local asset, raw_path = database_asset_from_line(headers, block:sub(position, last - 1))
+      if asset then
+        local key = asset_path_sort_key(asset)
+        local existed = asset_positions and state.by_path[key]
+        local current = add_loaded_database_asset(asset, key)
+        if offer and offer(current, key) then offer = nil end
+        if asset_positions and not existed then
+          asset_positions[key] = #state.assets
+        end
+      elseif raw_path ~= "" then
+        ignored = ignored + 1
       end
-    elseif raw_path ~= "" then
-      ignored = ignored + 1
+      position = last + 1
+      loaded = loaded + 1
+      if loaded % 64 == 0 then
+        if block_start then session.index_bytes = block_start + last end
+        startup_checkpoint("读取素材索引")
+      end
     end
-    loaded = loaded + 1
-    if loaded % 64 == 0 then startup_checkpoint("读取素材索引") end
+    if block_start then session.index_bytes = block_start + #block end
   end
 
   file:close()
@@ -20713,7 +20837,7 @@ function load_database()
   end
 end
 
-function database_asset_from_line(headers, line)
+function database_asset_from_line(headers, line, preview_only)
   local asset, position = {}, 1
   local escaped = line:find("%", 1, true) ~= nil
   for _, field in ipairs(headers) do
@@ -20723,7 +20847,7 @@ function database_asset_from_line(headers, line)
     position = last and last + 1 or #line + 1
   end
   local raw_path = asset.path or ""
-  return normalize_database_asset(asset), raw_path
+  return normalize_database_asset(asset, preview_only), raw_path
 end
 
 function database_asset_from_values(headers, values)
@@ -20734,7 +20858,7 @@ function database_asset_from_values(headers, values)
   return normalize_database_asset(asset)
 end
 
-function normalize_database_asset(asset)
+function normalize_database_asset(asset, preview_only)
   if not asset.path or asset.path == ""
     or is_ignored_media_path(asset.path) then
     return nil
@@ -20769,7 +20893,7 @@ function normalize_database_asset(asset)
   if asset.fingerprint ~= ""
     and not fingerprint_metadata_is_compatible(asset) then
     clear_asset_fingerprint(asset)
-    mark_database_snapshot_dirty()
+    if not preview_only then mark_database_snapshot_dirty() end
   end
   asset.last_seen = tonumber(asset.last_seen) or 0
   asset.artwork_path = tostring(asset.artwork_path or "")
@@ -21034,7 +21158,9 @@ end
 function write_database_asset_line(file, asset)
   local fields = database_asset_values(asset)
   for index, value in ipairs(fields) do
-    fields[index] = escape_tsv(value)
+    -- table.concat formats numeric fields identically and empty cells have
+    -- no escapes. Both are frequent in saved metadata.
+    if value ~= "" and type(value) ~= "number" then fields[index] = escape_tsv(value) end
   end
   return file:write(table.concat(fields, "\t"), "\n")
 end
@@ -21046,9 +21172,11 @@ function save_database_now()
 
   if not file then
     set_status("无法保存索引", true)
-    return
+    return false
   end
 
+  local startup = state.startup_session
+  if startup then startup.migration_writer = file end
   local next_generation =
     math.floor(tonumber(state.database_generation) or 0) + 1
   file:write(
@@ -21063,15 +21191,19 @@ function save_database_now()
   -- Catalog order has no persistence semantics; result views perform their
   -- own deterministic sort. Avoid a second 500k-entry array and O(n log n)
   -- sort in the rare synchronous durability fallback.
-  for _, asset in ipairs(state.assets) do
+  for index, asset in ipairs(state.assets) do
     if not write_database_asset_line(file, asset) then
-      file:close()
+      file:abort()
+      if startup then startup.migration_writer = nil end
       set_status("无法保存索引", true)
       return false
     end
+    if startup and index % 128 == 0 then startup_checkpoint() end
   end
 
-  if not file:close() then
+  local committed = file:close()
+  if startup then startup.migration_writer = nil end
+  if not committed then
     set_status("无法保存索引", true)
     return false
   end
@@ -47220,6 +47352,7 @@ function cleanup()
   end
   if state.startup_session then
     if state.preview then stop_preview() end
+    if state.startup_session.migration_writer then state.startup_session.migration_writer:abort() end
     if state.retired_preview_sources and #state.retired_preview_sources > 0 then
       cleanup_retired_preview_sources(true)
     end
@@ -47492,18 +47625,19 @@ AppState.set("startup_session", {
 function process_startup()
   local session = state.startup_session
   if not session or session.failure then return end
-  -- Idle startup is a short bounded burst. Fewer defer gaps reduce time to
-  -- the first usable catalog; playback keeps the shorter 12ms slice.
-  local playing = reaper.GetPlayState and (reaper.GetPlayState() & 1) ~= 0
   local started = reaper.time_precise()
-  local interactive = playing or state.preview or (WEBVIEW_MODE and QuickCatalog and QuickCatalog.reader)
-  session.deadline = started + (interactive and 0.012 or 0.036)
+  local playing = reaper.GetPlayState and (reaper.GetPlayState() & 5) ~= 0
+  local interactive = playing or state.preview or (state.interaction_until or 0) > started
+  session.deadline = started + (interactive and 0.012 or 0.024)
+  if WEBVIEW_MODE and not interactive then QuickCatalog.seek_first_match(started + 0.012) end
   local ok, failure = coroutine.resume(session.thread)
   local finished = reaper.time_precise()
   session.frames = (session.frames or 0) + 1
   session.cpu = (session.cpu or 0) + finished - started
   session.maximum_frame = math.max(session.maximum_frame or 0, finished - started)
   if not ok then
+    if WEBVIEW_MODE then QuickCatalog.finish() end
+    if session.migration_writer then session.migration_writer:abort(); session.migration_writer = nil end
     if session.reader then
       pcall(function() session.reader:close() end)
       session.reader = nil

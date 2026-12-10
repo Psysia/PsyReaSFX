@@ -460,13 +460,71 @@ body.right-hidden #inspector {
   cursor: col-resize;
   z-index: 1;
 }
+.result-viewport {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.result-viewport > * {
+  grid-area: 1 / 1;
+}
 #result-scroll {
   position: relative;
   overflow: auto;
   min-height: 0;
-  flex: 1;
   scrollbar-color: #606064 transparent;
   scrollbar-width: thin;
+}
+#library-loading {
+  place-self: center;
+  z-index: 1;
+  width: min(292px, calc(100% - 20px));
+  padding: 14px 16px;
+  display: grid;
+  gap: 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  pointer-events: none;
+}
+.loading-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+#loading-detail, #loading-percent {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+#loading-meter {
+  height: 5px;
+  background: var(--quiet);
+  overflow: hidden;
+  border-radius: 3px;
+}
+#loading-meter > span {
+  display: block;
+  width: var(--read-progress, 35%);
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+#loading-meter:not([aria-valuenow]) > span {
+  animation: library-loading-slide 1.4s ease-in-out infinite alternate;
+}
+@keyframes library-loading-slide {
+  to { transform: translateX(185%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #loading-meter:not([aria-valuenow]) > span {
+    animation: none;
+    margin-inline: auto;
+  }
 }
 #result-space {
   pointer-events: none;

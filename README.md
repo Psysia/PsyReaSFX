@@ -159,15 +159,15 @@ Detailed behavior, edge cases, dependencies, and shortcut suggestions are docume
 | Channel | Version | Notes |
 |---|---|---|
 | Stable | **0.9.3 WebView** | Default Windows x64 release, including the Beta 18 reliability fixes; requires ReaWebAPI. |
-| WebView beta | **0.9.4-beta10** | Browse and audition the first matching rows while the active catalog is still loading, including on a cold start. |
-| Previous WebView beta | **0.9.4-beta9** | Available in ReaPack Versions for rollback. |
+| WebView beta | **0.9.4-beta11** | See startup progress in the results list until the first rows are ready to audition. |
+| Previous WebView beta | **0.9.4-beta10** | Available in ReaPack Versions for rollback. |
 | Legacy-renderer beta | **0.9.2-beta4** | Available in Versions for rollback. |
 | Archived Stable | **0.9.1 / 0.9.0 / 0.8.5 / 0.7.23** | Retained in ReaPack Versions and GitHub Releases. |
 | Optional component | [PsyReaSFX Neural Similarity][neural-download] | Local neural similar-sound search for Windows x64. |
 
 PsyReaSFX keeps normal acoustic search available without the [optional neural component][neural-download]. AI semantic search is a separate API-based feature; user audio is not uploaded by that feature.
 
-**0.9.4 Beta 10 includes its runtime and audition decoder.** Enable pre-releases in ReaPack, update **PsyReaSFX.lua**, then close and reopen all PRS windows when updating from Beta 8 or Beta 9. From an earlier version, fully restart REAPER to load the bundled components. For an offline installation, close REAPER, extract the ZIP and run **Install-PsyReaSFX.cmd**. [Beta 10 release notes](docs/releases/release-notes-webview-0.9.4-beta10.md)
+**0.9.4 Beta 11 includes its runtime and audition decoder.** Enable pre-releases in ReaPack, update **PsyReaSFX.lua**, then close and reopen all PRS windows when updating from Beta 8 through Beta 10. From an earlier version, fully restart REAPER to load the bundled components. For an offline installation, close REAPER, extract the ZIP and run **Install-PsyReaSFX.cmd**. [Beta 11 release notes](docs/releases/release-notes-webview-0.9.4-beta11.md)
 
 Setup dialogs use Chinese when the Windows display language is Chinese and English otherwise.
 
